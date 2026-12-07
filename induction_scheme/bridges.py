@@ -1,50 +1,31 @@
 """Descent + μ-homomorphism (R1/R2) bridges for measure-style schemes.
 
-Concrete lemmas only — no abstract WF, no benchmark-named semantic templates.
-R1/R2 are driven by μ's domain sort, goal/peer helpers, and constructors.
+Concrete lemmas only — no abstract WF, no symbol-name heuristics or
+benchmark-named templates. All bridges are driven purely by SMT signatures,
+constructor arities, defining equations, and goal-related recursion structure.
 """
 
 from __future__ import annotations
 
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from smt_patterns import normalize_lemma_formula
+from smt_patterns import (
+    equality_lhs,
+    forall_matrix,
+    normalize_lemma_formula,
+    peel_implication,
+    sexpr_head_args,
+)
 
 from problem_profiler.types import ProblemProfile
 
 from .types import SchemeObligation
 
-_MEASURE_RET = frozenset({"Int", "Nat", "nat", "Natural"})
-# Never treat these as μ-domain helpers for R1.
+# Standard SMT-LIB core / LIA built-ins never treated as user μ-domain helpers.
 _R1_SKIP_FUNS = frozenset({
-    "plus", "minus", "mult", "div", "mod", "abs", "ite",
-    "and", "or", "not", "=>", "=", "<", ">", "<=", ">=",
+    "ite", "and", "or", "not", "=>", "=", "<", ">", "<=", ">=",
+    "+", "-", "*", "div", "mod", "abs",
 })
-
-# Descent helpers: name prefixes / exact tokens (keep existing TIP coverage).
-_DESCENT_NAME_PREFIXES = (
-    "filter", "delete", "remove", "take", "drop", "ztake", "zdrop",
-    "butlast", "evens", "odds",
-)
-_DESCENT_NAME_EXACT = frozenset({
-    "bubble", "take", "drop", "ztake", "zdrop", "delete",
-})
-# Never treat these as μ-nonincreasing from name alone (signature ambiguous).
-_DESCENT_NAME_BLOCK = frozenset({
-    "append", "concat", "union", "inter", "reverse", "rev", "snoc",
-    "cons", "zcons", "++", "insort", "insert", "sinsert", "qsort",
-    "isort", "msort", "ssort", "tsort", "bsort", "hsort", "nmsort",
-    "sort", "merge", "zip", "map", "interleave", "rotate",
-})
-
-
-def _is_descent_name(name: str) -> bool:
-    low = name.lower()
-    if low in _DESCENT_NAME_BLOCK:
-        return False
-    if low in _DESCENT_NAME_EXACT:
-        return True
-    return any(low.startswith(p) for p in _DESCENT_NAME_PREFIXES)
 
 
 def generate_bridge_obligations(
@@ -58,10 +39,11 @@ def generate_bridge_obligations(
     measure_ret_sort: str,
     use_nat_to_int: bool,
 ) -> List[SchemeObligation]:
-    """Concrete descent + domain bridges (no abstract WF).
+    """Concrete descent + domain bridges (no abstract WF, no name heuristics).
 
     Descent peers are taken first from goal-related recursive-call analysis;
-    TIP-style name heuristics are only a fallback when that set is empty.
+    when that set is empty, a pure defining-equation non-increasing check is
+    applied over the goal's transitive function dependency closure.
     """
     out: List[SchemeObligation] = []
     seen: Set[str] = set()
@@ -88,9 +70,9 @@ def generate_bridge_obligations(
     )
     for obl in rc_descents:
         _add(obl)
-    # Name-table fallback when RC peers produced no descent obligations.
+    # Pure defining-equation fallback over goal-related functions when RC peers yield none.
     if not rc_descents:
-        for obl in _descent_known_shapes(
+        for obl in _descent_from_nonincreasing_defs(
             profile,
             induct_var=induct_var,
             induct_sort=induct_sort,
@@ -100,7 +82,7 @@ def generate_bridge_obligations(
             _add(obl)
 
     # μ domain for R1/R2: prefer the measure's input sort over induct_sort
-    # (they usually match; heap measures are on Heap even if binders differ).
+    # (they usually match; multi-ADT goals may measure a secondary ADT).
     mu_sort = (
         _sort_of_fun_input(dict(profile.signature.get("fun_sorts") or {}), measure_fun, 0)
         or induct_sort
@@ -232,16 +214,6 @@ def _list_nil_cons(
         elem_args = [args[i] for i in range(len(args)) if i != rec]
         elem = str(elem_args[0]) if elem_args else "Int"
         return nils[0], cons, elem
-    for nil_n, cons_n in (("nil", "cons"), ("Nil", "Cons"), ("znil", "zcons")):
-        if nil_n in ctors and cons_n in ctors:
-            args = ar.get(cons_n) or []
-            recs = _rec_positions(args, sort)
-            if len(recs) != 1:
-                continue
-            rec = recs[0]
-            elem_args = [args[i] for i in range(len(args)) if i != rec]
-            elem = str(elem_args[0]) if elem_args else "Int"
-            return nil_n, cons_n, elem
     return None
 
 
@@ -326,8 +298,8 @@ def _descent_from_recursive_calls(
     measure_fun: str,
     use_nat_to_int: bool,
 ) -> List[SchemeObligation]:
-    """μ(bridge-result) ≤ μ(arg) style lemmas from recursive_call peers."""
-    goal_syms = _goal_symbols(profile)
+    """μ(bridge-result) ≤ μ(arg) style lemmas from recursive_call peers in F_G."""
+    closure = set(_goal_symbol_closure(profile))
     out: List[SchemeObligation] = []
     fun_sorts = dict(profile.signature.get("fun_sorts") or {})
     mu = measure_fun
@@ -337,29 +309,212 @@ def _descent_from_recursive_calls(
         if fact.kind != "recursive_call":
             continue
         funs = [f for f in fact.function.split("/") if f]
-        if goal_syms and not any(f in goal_syms for f in funs):
+        if closure and not any(f in closure for f in funs):
             continue
-        peers = list(fact.bridge_peers or [])
-        for fun in funs:
-            for peer in peers or _infer_peers_from_eqs(profile, fun):
-                if peer in peers_seen:
-                    continue
-                peers_seen.add(peer)
-                out.extend(
-                    _descent_for_peer(
-                        profile,
-                        peer=peer,
-                        induct_var=induct_var,
-                        induct_sort=induct_sort,
-                        measure_fun=mu,
-                        use_nat_to_int=use_nat_to_int,
-                        fun_sorts=fun_sorts,
-                    )
+        for peer in list(fact.bridge_peers or []):
+            if peer in peers_seen:
+                continue
+            peers_seen.add(peer)
+            out.extend(
+                _descent_for_peer(
+                    profile,
+                    peer=peer,
+                    induct_var=induct_var,
+                    induct_sort=induct_sort,
+                    measure_fun=mu,
+                    use_nat_to_int=use_nat_to_int,
+                    fun_sorts=fun_sorts,
                 )
+            )
     return out
 
 
-def _descent_known_shapes(
+def _strip_forall(expr: str) -> str:
+    cur = (expr or "").strip()
+    while cur.startswith("(forall"):
+        _h, args = sexpr_head_args(cur)
+        if len(args) < 2:
+            break
+        cur = args[-1].strip()
+    return cur
+
+
+def _collect_branches(expr: str) -> List[str]:
+    t = (expr or "").strip()
+    if not t.startswith("("):
+        return [t]
+    h, a = sexpr_head_args(t)
+    if h == "ite" and len(a) == 3:
+        return _collect_branches(a[1]) + _collect_branches(a[2])
+    if h == "let" and len(a) >= 2:
+        return _collect_branches(a[-1])
+    return [t]
+
+
+def _goal_symbol_closure(profile: ProblemProfile) -> List[str]:
+    """Functions reachable from goal symbols via defining equations (SMT decl order)."""
+    fun_sorts = dict(profile.signature.get("fun_sorts") or {})
+    decl_order = [str(f) for f in (profile.signature.get("functions") or [])]
+    known_funs: Set[str] = set(fun_sorts) | set(decl_order)
+    deps: Dict[str, Set[str]] = {}
+    for rec in profile.formulas:
+        if rec.role == "goal" or rec.role_source in ("lemma_library", "attempt_feedback"):
+            continue
+        lhs = equality_lhs(rec.raw) or equality_lhs(peel_implication(forall_matrix(rec.raw)))
+        if not lhs:
+            continue
+        head = sexpr_head_args(lhs)[0] if lhs.startswith("(") else lhs
+        if not head:
+            continue
+        bucket = deps.setdefault(head, set())
+        for sym in rec.symbols or []:
+            if sym != head and sym in known_funs:
+                bucket.add(sym)
+
+    seen: Set[str] = set(_goal_symbols(profile)) & known_funs
+    stack = list(seen)
+    while stack:
+        cur = stack.pop()
+        for nxt in deps.get(cur, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+
+    ordered: List[str] = [f for f in decl_order if f in seen]
+    for f in fun_sorts:
+        if f in seen and f not in ordered:
+            ordered.append(f)
+    return ordered
+
+
+def _is_syntactically_nonincreasing(
+    profile: ProblemProfile,
+    fun: str,
+    sort: str,
+) -> bool:
+    """Pure defining-equation check for size-nonincreasing ``sort`` transformers.
+
+    Inspects only signatures, constructors, and defining equations (zero symbol-name
+    heuristics). Accepts unary (``τ → τ``) or single-parameter (``α × τ → τ`` /
+    ``τ × α → τ`` with ``α ≠ τ``) self-recursive functions whose defining equations
+    never wrap a recursive result in more than one ``sort`` constructor, never invoke
+    another non-constructor ``sort``-returning helper, and include at least one
+    element-dropping or base-shrinking branch.
+    """
+    fun_sorts = dict(profile.signature.get("fun_sorts") or {})
+    meta = fun_sorts.get(fun) or {}
+    in_sorts = [str(s) for s in (meta.get("input_sorts") or [])]
+    ret = str(meta.get("return_sort") or "")
+    if ret != sort or in_sorts.count(sort) != 1 or len(in_sorts) not in (1, 2):
+        return False
+
+    sort_arg_idx = in_sorts.index(sort)
+    ctors_list, arities = _ctor_tables(profile, sort)
+    ctors = set(ctors_list)
+    if not ctors:
+        return False
+    all_ctors = set(profile.signature.get("constructors") or [])
+    nullaries = {c for c in ctors if not _rec_positions(arities.get(c) or [], sort)}
+    rec_ctors = {c for c in ctors if _rec_positions(arities.get(c) or [], sort)}
+    selectors = set(profile.signature.get("selectors") or [])
+
+    eqs: List[Tuple[List[str], str]] = []
+    for rec in profile.formulas:
+        if rec.role == "goal" or rec.role_source in ("lemma_library", "attempt_feedback"):
+            continue
+        body = _strip_forall(rec.raw)
+        if not body.startswith("(="):
+            continue
+        _eq, args = sexpr_head_args(body)
+        if len(args) != 2:
+            continue
+        lhs, rhs = args[0].strip(), args[1].strip()
+        if not lhs.startswith("("):
+            continue
+        lh, la = sexpr_head_args(lhs)
+        if lh == fun and len(la) == len(in_sorts):
+            eqs.append((la, rhs))
+    if not eqs:
+        return False
+
+    has_self_rec = False
+    has_shrink = False
+
+    def _rec_ctor_depth(term: str) -> Optional[int]:
+        """Count nested recursive ``sort`` constructors; None if an unknown helper is called."""
+        t = (term or "").strip()
+        if not t.startswith("("):
+            return 0
+        h, a = sexpr_head_args(t)
+        if not h:
+            return None
+        if h == fun or h in selectors:
+            return 0
+        if h in ctors:
+            rec_pos = _rec_positions(arities.get(h) or [], sort)
+            if not rec_pos:
+                return 0
+            total = 0
+            for idx in rec_pos:
+                if idx >= len(a):
+                    return None
+                sub_d = _rec_ctor_depth(a[idx])
+                if sub_d is None:
+                    return None
+                total += sub_d
+            return 1 + total
+        h_ret = str((fun_sorts.get(h) or {}).get("return_sort") or "")
+        if h_ret == sort:
+            return None
+        return 0
+
+    for la, rhs in eqs:
+        sort_arg = la[sort_arg_idx].strip()
+        sort_lhs_is_rec_ctor = (
+            sort_arg.startswith("(")
+            and (sexpr_head_args(sort_arg)[0] in rec_ctors)
+        )
+        sort_lhs_is_base_ctor = (
+            sort_arg in nullaries
+            or (sort_arg.startswith("(") and sexpr_head_args(sort_arg)[0] in nullaries)
+        )
+        any_lhs_ctor = any(
+            (a.strip() in all_ctors)
+            or (a.strip().startswith("(") and sexpr_head_args(a.strip())[0] in all_ctors)
+            for a in la
+        )
+
+        for branch in _collect_branches(rhs):
+            if f"({fun} " in branch:
+                has_self_rec = True
+            depth = _rec_ctor_depth(branch)
+            if depth is None:
+                return False
+            if sort_lhs_is_rec_ctor:
+                if depth > 1:
+                    return False
+                if depth == 0:
+                    has_shrink = True
+            elif sort_lhs_is_base_ctor:
+                if depth > 0:
+                    return False
+            elif any_lhs_ctor:
+                # Non-sort parameter matched a constructor (e.g. take(zero, xs) = nil).
+                if depth > 0:
+                    return False
+                if branch.strip() in nullaries:
+                    has_shrink = True
+            else:
+                # Selector/tester `ite` style: LHS has variables only.
+                if depth > 1:
+                    return False
+                if depth == 0:
+                    has_shrink = True
+
+    return has_self_rec and has_shrink
+
+
+def _descent_from_nonincreasing_defs(
     profile: ProblemProfile,
     *,
     induct_var: str,
@@ -367,12 +522,11 @@ def _descent_known_shapes(
     measure_fun: str,
     use_nat_to_int: bool,
 ) -> List[SchemeObligation]:
-    """TIP-style name fallback when recursive-call peers yielded no descent."""
+    """Pure defining-equation descent candidates over the goal dependency closure."""
     fun_sorts = dict(profile.signature.get("fun_sorts") or {})
-    functions = set(profile.signature.get("functions") or []) | set(fun_sorts)
     out: List[SchemeObligation] = []
-    for name in sorted(functions):
-        if not _is_descent_name(name):
+    for name in _goal_symbol_closure(profile):
+        if not _is_syntactically_nonincreasing(profile, name, induct_sort):
             continue
         out.extend(
             _descent_for_peer(
@@ -431,8 +585,12 @@ def _selectors_to_sort(
         if idx < len(args) and args[idx] == elem_sort:
             out.append(sel)
 
-    # Also unary functions with explicit sorts.
-    names = set(profile.signature.get("selectors") or []) | set(fun_sorts)
+    # Also unary functions with explicit sorts (declaration order).
+    decl_order = [str(f) for f in (profile.signature.get("functions") or [])]
+    names: List[str] = []
+    for n in selector_order + decl_order + list(fun_sorts):
+        if n not in names:
+            names.append(n)
     for name in names:
         meta = fun_sorts.get(name) or {}
         inputs = [str(s) for s in (meta.get("input_sorts") or [])]
@@ -440,25 +598,11 @@ def _selectors_to_sort(
         if len(inputs) == 1 and inputs[0] == product_sort and ret == elem_sort:
             out.append(name)
 
-    prefer = ("second", "snd", "proj1", "proj2", "fst", "tail")
-    def _key(n: str) -> Tuple[int, str]:
-        low = n.lower()
-        for i, p in enumerate(prefer):
-            if low == p or low.endswith(p):
-                return (i, n)
-        return (len(prefer), n)
-    return sorted(set(out), key=_key)
-
-
-def _descent_name_blocked(name: str) -> bool:
-    low = name.lower()
-    if low in _DESCENT_NAME_BLOCK:
-        return True
-    # Prefix growers (e.g. append2) — keep narrow to avoid killing filter*.
-    for blocked in ("append", "concat", "merge", "qsort", "isort", "msort"):
-        if low == blocked or low.startswith(blocked + "_"):
-            return True
-    return False
+    dedup: List[str] = []
+    for n in out:
+        if n not in dedup:
+            dedup.append(n)
+    return dedup
 
 
 def _descent_for_peer(
@@ -476,21 +620,32 @@ def _descent_for_peer(
     peer_in = [str(s) for s in (peer_meta.get("input_sorts") or [])]
     peer_out = str(peer_meta.get("return_sort") or "")
     out: List[SchemeObligation] = []
-    blocked = _descent_name_blocked(peer)
 
-    # Same-sort transformers: μ(f(…,x,…)) ≤ μ(x) (filter / take / delete / …).
-    if (
-        not blocked
-        and peer_out == induct_sort
-        and induct_sort in peer_in
-    ):
+    # Same-sort transformers (single ``induct_sort`` input; binary τ×τ→τ combinators
+    # are handled by R1 homomorphism / R2 strict descent instead).
+    if peer_out == induct_sort and peer_in.count(induct_sort) == 1:
         if len(peer_in) == 2 and peer_in[-1] == induct_sort:
             p_sort = peer_in[0]
-            filt = f"({peer} p xs)"
+            filt = f"({peer} __p __xs)"
             body = (
-                f"(forall ((p {p_sort}) (xs {induct_sort})) "
+                f"(forall ((__p {p_sort}) (__xs {induct_sort})) "
                 f"(<= {_mu_term(mu, filt, use_nat_to_int=use_nat_to_int)} "
-                f"{_mu_term(mu, 'xs', use_nat_to_int=use_nat_to_int)}))"
+                f"{_mu_term(mu, '__xs', use_nat_to_int=use_nat_to_int)}))"
+            )
+            out.append(_obl(
+                obl_id=f"descent_{peer}_le",
+                ctor=f"descent_{peer}",
+                formula=body,
+                induct_var=induct_var,
+                induct_sort=induct_sort,
+            ))
+        elif len(peer_in) == 2 and peer_in[0] == induct_sort:
+            p_sort = peer_in[1]
+            filt = f"({peer} __xs __p)"
+            body = (
+                f"(forall ((__xs {induct_sort}) (__p {p_sort})) "
+                f"(<= {_mu_term(mu, filt, use_nat_to_int=use_nat_to_int)} "
+                f"{_mu_term(mu, '__xs', use_nat_to_int=use_nat_to_int)}))"
             )
             out.append(_obl(
                 obl_id=f"descent_{peer}_le",
@@ -501,9 +656,9 @@ def _descent_for_peer(
             ))
         elif len(peer_in) == 1 and peer_in[0] == induct_sort:
             body = (
-                f"(forall ((xs {induct_sort})) "
-                f"(<= {_mu_term(mu, f'({peer} xs)', use_nat_to_int=use_nat_to_int)} "
-                f"{_mu_term(mu, 'xs', use_nat_to_int=use_nat_to_int)}))"
+                f"(forall ((__xs {induct_sort})) "
+                f"(<= {_mu_term(mu, f'({peer} __xs)', use_nat_to_int=use_nat_to_int)} "
+                f"{_mu_term(mu, '__xs', use_nat_to_int=use_nat_to_int)}))"
             )
             out.append(_obl(
                 obl_id=f"descent_{peer}_le",
@@ -513,7 +668,7 @@ def _descent_for_peer(
                 induct_sort=induct_sort,
             ))
 
-    # Product unwrap: f : τ → σ with selector s : σ → τ (bubble/Pair generalized).
+    # Product unwrap: f : τ → σ with selector s : σ → τ.
     if (
         peer_out
         and peer_out != induct_sort
@@ -523,9 +678,9 @@ def _descent_for_peer(
     ):
         for sel in _selectors_to_sort(profile, peer_out, induct_sort):
             body = (
-                f"(forall ((xs {induct_sort})) "
-                f"(<= {_mu_term(mu, f'({sel} ({peer} xs))', use_nat_to_int=use_nat_to_int)} "
-                f"{_mu_term(mu, 'xs', use_nat_to_int=use_nat_to_int)}))"
+                f"(forall ((__xs {induct_sort})) "
+                f"(<= {_mu_term(mu, f'({sel} ({peer} __xs))', use_nat_to_int=use_nat_to_int)} "
+                f"{_mu_term(mu, '__xs', use_nat_to_int=use_nat_to_int)}))"
             )
             out.append(_obl(
                 obl_id=f"descent_{peer}_{sel}_le",
@@ -534,31 +689,9 @@ def _descent_for_peer(
                 induct_var=induct_var,
                 induct_sort=induct_sort,
             ))
-            break  # one selector is enough (prefer second/…)
+            break  # one selector is enough
 
     return out
-
-
-def _infer_peers_from_eqs(profile: ProblemProfile, fun: str) -> List[str]:
-    """Fallback peer heads mentioned in self-call args of ``fun``."""
-    constructors = set(profile.signature.get("constructors") or [])
-    selectors = set(profile.signature.get("selectors") or [])
-    peers: Set[str] = set()
-    for rec in profile.formulas:
-        if rec.role == "goal" or rec.role_source in ("lemma_library", "attempt_feedback"):
-            continue
-        if fun not in (rec.symbols or []):
-            continue
-        raw = rec.raw or ""
-        if f"({fun} " not in raw:
-            continue
-        for sym in rec.symbols or []:
-            if sym == fun or sym in constructors or sym in selectors:
-                continue
-            if sym in ("ite", "and", "or", "not", "=>", "=", "let", "forall", "exists"):
-                continue
-            peers.add(sym)
-    return sorted(peers)[:6]
 
 
 def _mu_domain_helpers(
@@ -567,36 +700,16 @@ def _mu_domain_helpers(
     mu_sort: str,
     measure_fun: str,
 ) -> List[str]:
-    """Same-sort binary helpers linked to the goal via peers / equations."""
-    goal_syms = _goal_symbols(profile)
+    """Same-sort binary helpers in the goal dependency closure F_G (SMT decl order)."""
     fun_sorts = dict(profile.signature.get("fun_sorts") or {})
-    peer_names: Set[str] = set()
-    for fun in sorted(goal_syms):
-        peer_names.update(_infer_peers_from_eqs(profile, fun))
-    for fact in profile.recursion_structure:
-        if fact.kind != "recursive_call":
-            continue
-        funs = [f for f in fact.function.split("/") if f]
-        if goal_syms and not any(f in goal_syms for f in funs):
-            continue
-        peer_names.update(fact.bridge_peers or [])
-        for fun in funs:
-            peer_names.update(_infer_peers_from_eqs(profile, fun))
-
     out: List[str] = []
-    for name, meta in sorted(fun_sorts.items()):
+    for name in _goal_symbol_closure(profile):
         if name == measure_fun or name in _R1_SKIP_FUNS:
             continue
-        low = name.lower()
-        if low in _R1_SKIP_FUNS or "minimum" in low or "maximum" in low:
-            continue
+        meta = fun_sorts.get(name) or {}
         inputs = [str(s) for s in (meta.get("input_sorts") or [])]
         ret = str(meta.get("return_sort") or "")
-        if len(inputs) != 2 or inputs[0] != mu_sort or inputs[1] != mu_sort:
-            continue
-        if ret != mu_sort:
-            continue
-        if name in goal_syms or name in peer_names:
+        if len(inputs) == 2 and inputs[0] == mu_sort and inputs[1] == mu_sort and ret == mu_sort:
             out.append(name)
     return out
 
@@ -614,11 +727,16 @@ def _mu_nullary_ctors(profile: ProblemProfile, mu_sort: str) -> List[str]:
 
 
 def _mu_guard_preds(profile: ProblemProfile, mu_sort: str) -> List[str]:
-    """Unary Bool predicates on ``mu_sort`` that appear in the goal."""
+    """Unary Bool predicates on ``mu_sort`` that appear in the goal (decl order)."""
     goal_syms = _goal_symbols(profile)
     fun_sorts = dict(profile.signature.get("fun_sorts") or {})
+    decl_order = [str(f) for f in (profile.signature.get("functions") or [])]
+    ordered = [n for n in decl_order if n in goal_syms]
+    for n in fun_sorts:
+        if n in goal_syms and n not in ordered:
+            ordered.append(n)
     out: List[str] = []
-    for name in sorted(goal_syms):
+    for name in ordered:
         meta = fun_sorts.get(name) or {}
         inputs = [str(s) for s in (meta.get("input_sorts") or [])]
         ret = str(meta.get("return_sort") or "")
@@ -627,14 +745,62 @@ def _mu_guard_preds(profile: ProblemProfile, mu_sort: str) -> List[str]:
     return out
 
 
-def _mu_plus_op(profile: ProblemProfile, measure_ret_sort: str) -> str:
-    if measure_ret_sort == "Int":
-        return "+"
-    functions = set(profile.signature.get("functions") or [])
+def _find_peano_add_op(profile: ProblemProfile, nat_sort: str) -> Optional[str]:
+    """Identify a binary Peano addition op purely via its defining equations."""
+    from .generate import _nat_zero_succ
+
+    pair = _nat_zero_succ(profile, nat_sort)
+    if pair is None:
+        return None
+    zero, succ = pair
     fun_sorts = dict(profile.signature.get("fun_sorts") or {})
-    if "plus" in functions or "plus" in fun_sorts:
-        return "plus"
-    return "+"
+    decl_order = [str(f) for f in (profile.signature.get("functions") or [])]
+    candidates = [
+        f for f in (decl_order + [k for k in fun_sorts if k not in decl_order])
+        if (fun_sorts.get(f) or {}).get("input_sorts") == [nat_sort, nat_sort]
+        and (fun_sorts.get(f) or {}).get("return_sort") == nat_sort
+    ]
+    for op in candidates:
+        base_ok = False
+        step_ok = False
+        for rec in profile.formulas:
+            if rec.role == "goal" or rec.role_source in ("lemma_library", "attempt_feedback"):
+                continue
+            body = _strip_forall(rec.raw)
+            if not body.startswith("(="):
+                continue
+            _eq, args = sexpr_head_args(body)
+            if len(args) != 2:
+                continue
+            lhs, rhs = args[0].strip(), args[1].strip()
+            if not lhs.startswith("("):
+                continue
+            lh, la = sexpr_head_args(lhs)
+            if lh != op or len(la) != 2:
+                continue
+            a0, a1 = la[0].strip(), la[1].strip()
+            if (a0 == zero and rhs == a1) or (a1 == zero and rhs == a0):
+                base_ok = True
+            if (
+                (a0.startswith(f"({succ} ") or a1.startswith(f"({succ} "))
+                and rhs.startswith(f"({succ} ")
+                and f"({op} " in rhs
+            ):
+                step_ok = True
+        if base_ok and step_ok:
+            return op
+    return None
+
+
+def _mu_plus_op(
+    profile: ProblemProfile,
+    measure_ret_sort: str,
+    *,
+    use_nat_to_int: bool = False,
+) -> str:
+    if use_nat_to_int or measure_ret_sort == "Int":
+        return "+"
+    return _find_peano_add_op(profile, measure_ret_sort) or "+"
 
 
 def _mu_homomorphism_bridges(
@@ -653,16 +819,16 @@ def _mu_homomorphism_bridges(
         return []
     nullaries = _mu_nullary_ctors(profile, mu_sort)
     guards = _mu_guard_preds(profile, mu_sort)
-    plus = _mu_plus_op(profile, measure_ret_sort)
+    plus = _mu_plus_op(
+        profile, measure_ret_sort, use_nat_to_int=use_nat_to_int,
+    )
     out: List[SchemeObligation] = []
 
     def _mu(arg: str) -> str:
         return _mu_term(measure_fun, arg, use_nat_to_int=use_nat_to_int)
 
     def _sum(a: str, b: str) -> str:
-        if plus == "+":
-            return f"(+ {_mu(a)} {_mu(b)})"
-        return f"(plus {_mu(a)} {_mu(b)})"
+        return f"({plus} {_mu(a)} {_mu(b)})"
 
     def _with_guards(body: str, vars_: Sequence[str]) -> str:
         if not guards:
@@ -789,15 +955,12 @@ def bridge_role(ctor: str) -> str:
         c.startswith("descent_")
         or c.endswith("_le")
         or c == "mu_lt"
-        or "merge_lt" in c
     ):
         return "descent"
     if (
         c.startswith("mu_hom_")
         or c.startswith("mu_prop_")
         or c.startswith("semantic_")
-        or c.startswith("sort_")
-        or c.startswith("heap_")
     ):
         return "semantic"
     return "other"

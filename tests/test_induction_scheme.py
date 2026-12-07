@@ -667,15 +667,42 @@ def test_synthesize_list_len_snoc_recursive_first() -> None:
     assert "(+ 1 (__scheme_list_len __a0))" in prelude
 
 
-def test_descent_name_covers_remove_prefix() -> None:
-    from induction_scheme.bridges import _is_descent_name
+def test_syntactic_nonincreasing_without_name_heuristics() -> None:
+    """Defining-equation non-increasing check works under arbitrary renamed symbols."""
+    from induction_scheme.bridges import _is_syntactically_nonincreasing
+    from problem_profiler import build_problem_profile
 
-    assert _is_descent_name("filter")
-    assert _is_descent_name("filter_gt")
-    assert _is_descent_name("remove1")
-    assert _is_descent_name("butlast")
-    assert not _is_descent_name("append")
-    assert not _is_descent_name("qsort")
+    smt = """
+(set-logic ALL)
+(declare-datatypes ((S0 0) (P0 0)) (
+  ((c_nil) (c_cons (s_hd Int) (s_tl S0)))
+  ((p_zero) (p_succ (p_pred P0)))
+))
+(declare-fun fn_keep (Int S0) S0)
+(declare-fun fn_prefix (P0 S0) S0)
+(declare-fun fn_grow (S0 S0) S0)
+(declare-fun fn_dup (S0) S0)
+(assert (forall ((k Int)) (= (fn_keep k c_nil) c_nil)))
+(assert (forall ((k Int) (x Int) (xs S0))
+  (= (fn_keep k (c_cons x xs)) (ite (< x k) (c_cons x (fn_keep k xs)) (fn_keep k xs)))))
+(assert (forall ((n P0)) (= (fn_prefix n c_nil) c_nil)))
+(assert (forall ((xs S0)) (= (fn_prefix p_zero xs) c_nil)))
+(assert (forall ((n P0) (x Int) (xs S0))
+  (= (fn_prefix (p_succ n) (c_cons x xs)) (c_cons x (fn_prefix n xs)))))
+(assert (forall ((ys S0)) (= (fn_grow c_nil ys) ys)))
+(assert (forall ((x Int) (xs S0) (ys S0))
+  (= (fn_grow (c_cons x xs) ys) (c_cons x (fn_grow xs ys)))))
+(assert (= (fn_dup c_nil) c_nil))
+(assert (forall ((x Int) (xs S0))
+  (= (fn_dup (c_cons x xs)) (c_cons x (c_cons x (fn_dup xs))))))
+(assert (not (forall ((xs S0)) (= xs xs))))
+(check-sat)
+"""
+    prof = build_problem_profile(smt)
+    assert _is_syntactically_nonincreasing(prof, "fn_keep", "S0")
+    assert _is_syntactically_nonincreasing(prof, "fn_prefix", "S0")
+    assert not _is_syntactically_nonincreasing(prof, "fn_grow", "S0")
+    assert not _is_syntactically_nonincreasing(prof, "fn_dup", "S0")
 
 
 def test_qsort_emits_descent_not_isort_templates() -> None:

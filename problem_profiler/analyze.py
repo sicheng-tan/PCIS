@@ -179,7 +179,7 @@ def _analyze_recursion(
                 kind="other_decreasing_recursion",
                 source_formula_ids=sorted(set(rec_ids)),
                 evidence_level="heuristic",
-                detail="self-call with pred/succ/-/(+ 1 n) style argument",
+                detail="self-call with Int arithmetic decrease (- / (+ 1 n))",
             ))
         else:
             bridges = _bridge_symbols_for_fun(
@@ -526,9 +526,7 @@ def _looks_numeric_decrease(profile: ProblemProfile, fun: str) -> bool:
         if rec.role == "goal" or rec.role_source in ("lemma_library", "attempt_feedback"):
             continue
         raw = rec.raw
-        if any(tok in raw for tok in (
-            f"({fun} (pred ", f"({fun} (- ", f"({fun} (suc",
-        )):
+        if f"({fun} (- " in raw:
             return True
         # B: Int Peano via (+ 1 n) / (+ n 1) on a self-call argument.
         if _fun_has_int_succ_arg(raw, fun):

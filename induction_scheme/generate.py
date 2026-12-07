@@ -23,13 +23,6 @@ from .types import SchemeAttempt, SchemeObligation
 _INT_SORTS = frozenset({"Int"})
 _INT_BASE = "0"
 _INT_STEP = "(+ 1 _)"
-_MEASURE_RETURN_SORTS = frozenset({"Int", "Nat", "nat", "Natural"})
-_MEASURE_NAME_BONUS = (
-    "zlength", "length", "len", "lentree", "hsize", "size", "sizeof",
-    "height", "depth", "weight", "rank",
-)
-# Reject Int-typed functions that are not size-like (e.g. ssort_minimum).
-_MEASURE_NAME_BLOCK_SUBSTR = ("minimum", "maximum")
 
 
 def generate_scheme(
@@ -311,17 +304,119 @@ def _fill_measure_attempt(
     return attempt
 
 
-def _measure_defn_score(profile: ProblemProfile, name: str, sort: str) -> int:
-    """Score how much ``name`` looks like a size via defining equations.
+def _is_measure_return_sort(profile: ProblemProfile, ret_sort: str) -> bool:
+    """True for SMT-LIB ``Int`` or any Peano-shaped ADT (1 nullary + 1 unary rec ctor)."""
+    if not ret_sort:
+        return False
+    if ret_sort in _INT_SORTS:
+        return True
+    return _nat_zero_succ(profile, ret_sort) is not None
 
-    Only equations whose LHS head is ``name`` count. Prefers a zero/Z/zero base
-    and a step whose RHS mentions ``name`` again under succ/+1/plus.
+
+def _collect_ite_leaves(expr: str) -> List[str]:
+    """Flatten nested ``ite`` / ``let`` expressions to their value leaf branches."""
+    t = (expr or "").strip()
+    if not t.startswith("("):
+        return [t]
+    head, args = sexpr_head_args(t)
+    if head == "ite" and len(args) == 3:
+        return _collect_ite_leaves(args[1]) + _collect_ite_leaves(args[2])
+    if head == "let" and len(args) >= 2:
+        return _collect_ite_leaves(args[-1])
+    return [t]
+
+
+def _measure_step_rhs_matches(
+    rhs: str,
+    *,
+    name: str,
+    ret_sort: str,
+    ret_step_ops: Set[str],
+) -> Tuple[bool, int]:
+    """Check whether ``rhs`` folds recursive ``(name ...)`` calls via a step op."""
+    t = (rhs or "").strip()
+    needle = f"({name} "
+    if needle not in t:
+        return False, 0
+    if not t.startswith("("):
+        return False, 0
+    head, args = sexpr_head_args(t)
+    if not head or head not in ret_step_ops:
+        return False, 0
+    self_apps = t.count(needle)
+    if head == "+":
+        # Require an explicit positive increment (e.g. + 1 ...) or combining >=2 sub-measures.
+        has_pos_const = any(
+            a.strip().isdigit() and int(a.strip()) > 0
+            for a in args
+        )
+        if not (has_pos_const or self_apps >= 2):
+            return False, 0
+    return True, self_apps
+
+
+def _measure_defn_score(profile: ProblemProfile, name: str, sort: str) -> int:
+    """Score how much unary ``name : sort -> ret`` looks like a size via defining equations.
+
+    Purely structural (zero symbol-name heuristics): inspects constructor-pattern
+    LHS and selector/``ite`` defining equations against ``Int`` (``0`` / ``+``)
+    or Peano-shaped return ADTs (nullary zero / unary successor / binary ret op).
+    Returns 0 unless both a zero-like base case and a recursive step case exist.
     """
-    if not name:
+    if not name or not sort:
         return 0
+    fun_sorts = dict(profile.signature.get("fun_sorts") or {})
+    meta = fun_sorts.get(name) or {}
+    inputs = [str(s) for s in (meta.get("input_sorts") or [])]
+    ret = str(meta.get("return_sort") or "")
+    if len(inputs) != 1 or inputs[0] != sort:
+        return 0
+    if not _is_measure_return_sort(profile, ret):
+        return 0
+
+    dt = {
+        str(k): [str(x) for x in (v or [])]
+        for k, v in (profile.signature.get("datatype_constructors") or {}).items()
+    }
+    arities = {
+        str(k): [str(x) for x in (v or [])]
+        for k, v in (profile.signature.get("constructor_arities") or {}).items()
+    }
+    ctors = set(dt.get(sort) or [])
+    if not ctors:
+        return 0
+    base_ctors = {
+        c for c in ctors
+        if not any(s == sort for s in (arities.get(c) or []))
+    }
+    rec_ctors = {
+        c for c in ctors
+        if any(s == sort for s in (arities.get(c) or []))
+    }
+    if not base_ctors or not rec_ctors:
+        return 0
+
+    ret_zeros: Set[str] = set()
+    ret_step_ops: Set[str] = set()
+    if ret in _INT_SORTS:
+        ret_zeros.add("0")
+        ret_step_ops.add("+")
+    else:
+        pair = _nat_zero_succ(profile, ret)
+        if pair is None:
+            return 0
+        z_ctor, s_ctor = pair
+        ret_zeros.add(z_ctor)
+        ret_step_ops.add(s_ctor)
+        # Any binary ret × ret → ret operator (e.g. Peano addition) can fold sub-measures.
+        for fn, fmeta in fun_sorts.items():
+            fins = [str(x) for x in (fmeta.get("input_sorts") or [])]
+            fret = str(fmeta.get("return_sort") or "")
+            if len(fins) == 2 and fins[0] == ret and fins[1] == ret and fret == ret:
+                ret_step_ops.add(fn)
+
     base_hit = False
     step_hit = False
-    n_defns = 0
     step_self_apps = 0
 
     def _strip_forall(body: str) -> str:
@@ -330,11 +425,11 @@ def _measure_defn_score(profile: ProblemProfile, name: str, sort: str) -> int:
             _h, args = sexpr_head_args(cur)
             if len(args) < 2:
                 break
-            cur = args[-1]
+            cur = args[-1].strip()
         return cur
 
     for rec in profile.formulas:
-        if rec.role == "goal":
+        if rec.role == "goal" or rec.role_source in ("lemma_library", "attempt_feedback"):
             continue
         raw = (rec.raw or "").strip()
         if not raw:
@@ -345,103 +440,105 @@ def _measure_defn_score(profile: ProblemProfile, name: str, sort: str) -> int:
         _eq, args = sexpr_head_args(body)
         if len(args) < 2:
             continue
-        lhs, rhs = args[0], args[1]
+        lhs, rhs = args[0].strip(), args[1].strip()
         if not lhs.startswith("("):
             continue
         head, lhs_args = sexpr_head_args(lhs)
-        if head != name:
+        if head != name or len(lhs_args) != 1:
             continue
-        n_defns += 1
-        rhs_has_self = f"({name} " in rhs or rhs == f"({name})"
-        # Nullary / leaf base: (= (name c) 0|Z|zero)
-        if len(lhs_args) == 1 and not str(lhs_args[0]).startswith("("):
-            if rhs in ("0", "Z", "zero") or rhs.lower() == "zero":
-                base_hit = True
-        # Step: ctor on LHS, self on RHS, arithmetic successor-ish.
-        if lhs_args and str(lhs_args[0]).startswith("(") and rhs_has_self:
-            if any(
-                tok in rhs
-                for tok in (f"(succ ", f"(S ", f"(+ 1 ", f"(+1 ", f"(plus ")
-            ):
-                step_hit = True
-                step_self_apps = max(step_self_apps, rhs.count(f"({name} "))
+        arg0 = lhs_args[0].strip()
 
-    score = 0
-    if base_hit:
-        score += 28
-    if step_hit:
-        score += 28
-        # Prefer measures that fold all recursive children (hsize) over spines (height).
-        score += min(12, step_self_apps * 5)
-    if base_hit and step_hit:
-        score += 12
-    elif n_defns:
-        score += min(4, n_defns)
-    # Soft boost when the measure domain sort appears in defns (same ADT).
-    if sort and score and any(
-        sort in (rec.raw or "")
-        for rec in profile.formulas
-        if name in (rec.symbols or [])
-    ):
-        score += 2
+        # Style 1: constructor-pattern LHS.
+        lhs_ctor = None
+        if arg0 in ctors:
+            lhs_ctor = arg0
+        elif arg0.startswith("("):
+            ch, _ = sexpr_head_args(arg0)
+            if ch in ctors:
+                lhs_ctor = ch
+
+        if lhs_ctor in base_ctors:
+            if any(leaf in ret_zeros for leaf in _collect_ite_leaves(rhs)):
+                base_hit = True
+            continue
+        if lhs_ctor in rec_ctors:
+            for leaf in _collect_ite_leaves(rhs):
+                ok_step, apps = _measure_step_rhs_matches(
+                    leaf, name=name, ret_sort=ret, ret_step_ops=ret_step_ops,
+                )
+                if ok_step:
+                    step_hit = True
+                    step_self_apps = max(step_self_apps, apps)
+            continue
+
+        # Style 2: selector/tester `ite` LHS — (= (f x) (ite (is-C x) ... 0))
+        if not arg0.startswith("("):
+            for leaf in _collect_ite_leaves(rhs):
+                if leaf in ret_zeros:
+                    base_hit = True
+                    continue
+                ok_step, apps = _measure_step_rhs_matches(
+                    leaf, name=name, ret_sort=ret, ret_step_ops=ret_step_ops,
+                )
+                if ok_step:
+                    step_hit = True
+                    step_self_apps = max(step_self_apps, apps)
+
+    if not (base_hit and step_hit):
+        return 0
+
+    score = 60 + min(24, step_self_apps * 8)
     return score
 
 
 def select_measure_fun(profile: ProblemProfile, sort: str) -> Optional[str]:
-    """Pick μ : ``sort`` → Int/Nat.
+    """Pick unary ``μ : sort → Int/Peano`` strictly from defining equations.
 
-    Prefers symbols whose *definitions* look like size (base 0 + 1+/S step);
-    name tokens (len/size/height/…) are a soft tie-break only. Rejects min/max.
+    Requires unary domain ``sort``, an ``Int`` or Peano-shaped return sort, and
+    defining equations exhibiting both a zero base case and a recursive step
+    increment/fold. Zero symbol-name heuristics; ties break by return sort
+    (``Int`` preferred), structural observer status, and SMT declaration order
+    (preserving α-renaming invariance).
     """
     if not sort:
         return None
     fun_sorts = dict(profile.signature.get("fun_sorts") or {})
-    candidates: List[Tuple[int, str]] = []
+    decl_order = [str(f) for f in (profile.signature.get("functions") or [])]
+    decl_rank = {fn: i for i, fn in enumerate(decl_order)}
+    obs_by_name = {obs.function: obs for obs in profile.observer_candidates}
+
+    candidates: List[Tuple[int, int, int, int, str]] = []
+    seen: Set[str] = set()
 
     def consider(name: str) -> None:
+        if not name or name in seen:
+            return
+        seen.add(name)
         meta = fun_sorts.get(name) or {}
         inputs = [str(s) for s in (meta.get("input_sorts") or [])]
         ret = str(meta.get("return_sort") or "")
-        if ret not in _MEASURE_RETURN_SORTS:
+        if len(inputs) != 1 or inputs[0] != sort:
             return
-        if sort not in inputs:
-            return
-        low = name.lower()
-        if any(b in low for b in _MEASURE_NAME_BLOCK_SUBSTR):
+        if not _is_measure_return_sort(profile, ret):
             return
         defn = _measure_defn_score(profile, name, sort)
-        score = defn
-        bonus = False
-        for i, token in enumerate(_MEASURE_NAME_BONUS):
-            if token in low:
-                score += max(1, 10 - i)
-                bonus = True
-                break
-        if not bonus and defn == 0:
-            if len(inputs) != 1:
-                return
-            score += 1
-        if len(inputs) == 1:
-            score += 4
-        if ret == "Int":
-            score += 3
-        for obs in profile.observer_candidates:
-            if obs.function == name:
-                score += 3
-                if obs.evidence_level == "structural":
-                    score += 4
-                break
-        candidates.append((score, name))
+        if defn <= 0:
+            return
+        int_pref = 1 if ret in _INT_SORTS else 0
+        obs = obs_by_name.get(name)
+        obs_pref = 2 if (obs and obs.evidence_level == "structural") else (1 if obs else 0)
+        order_idx = decl_rank.get(name, len(decl_order))
+        candidates.append((defn, int_pref, obs_pref, -order_idx, name))
 
-    for obs in profile.observer_candidates:
-        consider(obs.function)
+    for name in decl_order:
+        consider(name)
     for name in fun_sorts:
         consider(name)
 
     if not candidates:
         return None
-    candidates.sort(key=lambda t: (-t[0], t[1]))
-    return candidates[0][1]
+    candidates.sort(key=lambda t: (-t[0], -t[1], -t[2], -t[3]))
+    return candidates[0][4]
 
 
 def select_induct_var_for_measure(
@@ -513,10 +610,6 @@ def _nat_zero_succ(
     ]
     if len(zeros) == 1 and len(succs) == 1:
         return zeros[0], succs[0]
-    # Name heuristics
-    for z, s in (("Z", "S"), ("zero", "succ"), ("O", "S"), ("Zero", "Succ")):
-        if z in ctors and s in ctors:
-            return z, s
     return None
 
 

@@ -17,7 +17,11 @@ from unittest.mock import patch
 
 import pytest
 
-from induction_scheme.bridges import _is_descent_name, _list_nil_cons, pick_or_synthesize_measure
+from induction_scheme.bridges import (
+    _is_syntactically_nonincreasing,
+    _list_nil_cons,
+    pick_or_synthesize_measure,
+)
 from induction_scheme.generate import generate_scheme, select_measure_fun
 from induction_scheme.ledger import harvest_scheme_proved_to_library
 from induction_scheme.types import SchemeAttempt, SchemeObligation
@@ -371,28 +375,40 @@ def test_B1_int_len_fixture_no_synth_list_len() -> None:
 
 
 # ---------------------------------------------------------------------------
-# B3. Descent name heuristics
+# B3. Pure defining-equation descent (zero name heuristics)
 # ---------------------------------------------------------------------------
 
 
-def test_B3_descent_prefixes_and_blocklist() -> None:
-    """Name table remains available as fallback; blocklist still excludes growers."""
-    assert _is_descent_name("filter")
-    assert _is_descent_name("filterlt")
-    assert _is_descent_name("filter_my")
-    assert not _is_descent_name("my_filter")  # infix — needs RC/signature peer path
-    assert _is_descent_name("remove1")
-    assert _is_descent_name("butlast")
-    assert not _is_descent_name("append")
-    assert not _is_descent_name("qsort")
-    assert not _is_descent_name("merge")
+def test_B3_syntactic_nonincreasing_replaces_name_heuristics() -> None:
+    """Defining-equation check accepts non-increasing ops and rejects growers regardless of names."""
+    smt = """
+(set-logic ALL)
+(declare-datatypes ((Seq 0)) (((empty) (step (hd Int) (tl Seq)))))
+(declare-fun op_a (Int Seq) Seq)
+(declare-fun op_b (Seq) Seq)
+(declare-fun op_grow (Seq Seq) Seq)
+(assert (forall ((k Int)) (= (op_a k empty) empty)))
+(assert (forall ((k Int) (x Int) (xs Seq))
+  (= (op_a k (step x xs)) (ite (= x k) (op_a k xs) (step x (op_a k xs))))))
+(assert (= (op_b empty) empty))
+(assert (forall ((x Int) (xs Seq))
+  (= (op_b (step x xs)) (ite (= xs empty) empty (step x (op_b xs))))))
+(assert (forall ((ys Seq)) (= (op_grow empty ys) ys)))
+(assert (forall ((x Int) (xs Seq) (ys Seq))
+  (= (op_grow (step x xs) ys) (step x (op_grow xs ys)))))
+(assert (not (forall ((xs Seq)) (= xs xs))))
+(check-sat)
+"""
+    prof = build_problem_profile(smt)
+    assert _is_syntactically_nonincreasing(prof, "op_a", "Seq")
+    assert _is_syntactically_nonincreasing(prof, "op_b", "Seq")
+    assert not _is_syntactically_nonincreasing(prof, "op_grow", "Seq")
 
 
 def test_B3_signature_descent_for_renamed_filter() -> None:
     """Same-sort transformer peer needs no filter* name (RC/signature path)."""
-    from induction_scheme.bridges import _descent_for_peer, _is_descent_name
+    from induction_scheme.bridges import _descent_for_peer
 
-    assert not _is_descent_name("my_filter")
     smt = """
 (set-logic ALL)
 (declare-datatypes ((list 0)) (((nil) (cons (head Int) (tail list)))))

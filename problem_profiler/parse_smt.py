@@ -311,7 +311,7 @@ def parse_smt_profile(smt_text: str, *, problem_id: str = "") -> ProblemProfile:
         "datatype_constructors": {
             k: list(v) for k, v in sorted(datatype_ctors.items())
         },
-        "selectors": sorted(selector_to_ctor.keys()),
+        "selectors": list(selector_to_ctor.keys()),
         "selector_to_ctor": dict(selector_to_ctor),
         "fun_sorts": fun_sorts,
     }

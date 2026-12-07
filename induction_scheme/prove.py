@@ -122,13 +122,13 @@ def prove_obligations(
         c = o.ctor or ""
         if c == "nonneg":
             return (0, o.obl_id)
-        if c == "mu_hom_base" or c.endswith("_hleaf") or "hleaf" in o.obl_id:
+        if c == "mu_hom_base":
             return (1, o.obl_id)
         if c.startswith("descent_") or c.endswith("_le"):
             return (2, o.obl_id)
         if c in ("mu_hom_step", "mu_prop_preserve"):
             return (3, o.obl_id)
-        if c == "mu_lt" or "merge_lt" in c:
+        if c == "mu_lt":
             return (4, o.obl_id)
         return (5, o.obl_id)
 
