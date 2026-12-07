@@ -1270,9 +1270,9 @@ def _select_induction_obligations(
     def rank(text: str) -> Tuple[int, int, int]:
         low = text.lower()
         overlap = sum(1 for tok in tokens if tok.lower() in low)
-        has_ctor = 1 if re.search(r"\bs\s*\(|\bcons\s*\(|\bsucc\s*\(", low) else 0
+        has_nested_app = 1 if re.search(r"[A-Za-z_][A-Za-z0-9_]*\s*\([^()]*\(", text) else 0
         has_diseq = 1 if "!=" in text else 0
-        return (overlap, has_ctor + has_diseq, -len(text))
+        return (overlap, has_nested_app + has_diseq, -len(text))
 
     cleaned.sort(key=rank, reverse=True)
     return cleaned[:limit]
@@ -1396,10 +1396,8 @@ def select_induction_schema_records(
         overlap = sum(1 for tok in tokens if tok.lower() in blob)
         concl = str(rec.get("conclusion") or "").lower()
         concl_overlap = sum(1 for tok in tokens if tok.lower() in concl)
-        # Prefer non-trivial conclusions (binary eq / both sides non-zero constant).
-        nontrivial = 1
-        if concl.startswith("zero =") or concl.startswith("0 ="):
-            nontrivial = 0
+        # Prefer non-trivial conclusions (avoid bare zero-constant LHS).
+        nontrivial = 0 if concl.startswith("0 =") else 1
         has_step = 1 if str(rec.get("step") or "").strip() else 0
         kind = str(rec.get("kind") or "")
         kind_score = 2 if kind == "structural" else (1 if kind == "integer" else 0)

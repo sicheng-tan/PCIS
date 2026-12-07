@@ -150,7 +150,7 @@ if __name__ == "__main__":
     process_files_in_folder(input_folder, output_folder)
     
     # # Example: compose a new smt2 file from a template
-    # example_subfolder = os.path.join(output_folder, "nichomachus-goal2")
+    # example_subfolder = os.path.join(output_folder, "example-task")
     # if os.path.exists(example_subfolder):
     #     template_path = os.path.join(example_subfolder, "template")
     #     new_lemmas_path = os.path.join(example_subfolder, "new_lemmas")

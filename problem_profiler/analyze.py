@@ -310,7 +310,7 @@ def _bridge_symbols_for_fun(
     selectors: Set[str],
     constructors: Set[str],
 ) -> List[str]:
-    """Heads mentioned in self-call args that are not ctor selectors (e.g. filter)."""
+    """Heads mentioned in self-call args that are not constructor selectors."""
     bridges: Set[str] = set()
     for rec in profile.formulas:
         if rec.role == "goal" or rec.role_source in ("lemma_library", "attempt_feedback"):

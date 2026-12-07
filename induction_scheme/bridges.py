@@ -874,7 +874,7 @@ def _mu_homomorphism_bridges(
         ))
 
         for P in guards:
-            # Predicate preservation under H (generic leftist-style companion).
+            # Predicate preservation under H (generic invariant-preservation companion).
             preserve = f"({P} ({H} a b))"
             body = _with_guards(preserve, ("a", "b"))
             out.append(_obl(

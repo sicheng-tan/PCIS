@@ -276,7 +276,7 @@ def _fill_measure_attempt(
     if not bridges:
         # No concrete descent/semantic bridges → skip measure.
         # Abstract WF (∀y. μ(y)<μ(x)⇒P[y])⇒P[x] was tried earlier and did not
-        # help bottleneck goals (heap/qsort/bub); it is intentionally not emitted.
+        # help non-structural recursive goals; it is intentionally not emitted.
         attempt.skipped = True
         attempt.skip_reason = "no_measure_bridges"
         return attempt

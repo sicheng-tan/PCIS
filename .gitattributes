@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.csv text eol=lf
+*.smt2 text eol=lf
+*.env text eol=lf
+*.example text eol=lf
+cvc/** binary
+vampire/vampire binary

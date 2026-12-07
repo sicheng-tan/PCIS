@@ -98,9 +98,9 @@ def prove_obligations(
 ) -> SchemeAttempt:
     """Short-prove open obligations; update status in place.
 
-    Proves ``nonneg`` / easy ctors first, then injects proved formulas as
-    axioms when attempting the remaining bridges (needed so e.g. ``hsize≥0``
-    unlocks ``plus`` guards before ``hsize(merge)=+``).
+    Proves ``nonneg`` / homomorphism base cases first, then injects proved
+    formulas as axioms when attempting the remaining bridges (so e.g.
+    ``μ(x)≥0`` unlocks arithmetic guards before binary homomorphism steps).
     """
     if not attempt.validated or attempt.skipped:
         return attempt
