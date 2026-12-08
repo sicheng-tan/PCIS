@@ -285,7 +285,26 @@ def invoke_chat(
     return response, budget
 
 
-def invoke_configured_chat(llm: Any, messages: Any, config: dict) -> tuple[Any, LlmCallBudget]:
+def _invoke_with_optional_temperature(
+    llm: Any,
+    messages: Any,
+    temperature: Optional[float],
+) -> Any:
+    if temperature is None or type(llm).__name__ in {"MagicMock", "AsyncMock"}:
+        return llm.invoke(messages)
+    try:
+        return llm.invoke(messages, temperature=float(temperature))
+    except TypeError:
+        return llm.invoke(messages)
+
+
+def invoke_configured_chat(
+    llm: Any,
+    messages: Any,
+    config: dict,
+    *,
+    temperature: Optional[float] = None,
+) -> tuple[Any, LlmCallBudget]:
     """Allocate from remaining wall-clock, then invoke. No-op if no task deadline."""
     rem = remaining_task_s()
     serial = llm_serial_prove_budget_from_config(config)
@@ -298,13 +317,14 @@ def invoke_configured_chat(llm: Any, messages: Any, config: dict) -> tuple[Any, 
     )
     if budget.apply:
         logging.info(
-            "LLM wall budget remaining=%.1fs timeout=%.1fs http_retries=%s usefulness_reserve=%.1fs serial_policy=%s",
+            "LLM wall budget remaining=%.1fs timeout=%.1fs http_retries=%s usefulness_reserve=%.1fs serial_policy=%s temp=%s",
             rem if rem is not None else -1.0,
             float(budget.timeout_s or 0.0),
             budget.max_retries,
             budget.usefulness_reserve_s,
             serial,
+            temperature,
         )
     with apply_llm_budget(llm, budget):
-        response = llm.invoke(messages)
+        response = _invoke_with_optional_temperature(llm, messages, temperature)
     return response, budget

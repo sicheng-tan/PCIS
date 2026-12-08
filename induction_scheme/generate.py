@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from smt_patterns import normalize_lemma_formula, sexpr_head_args
+from smt_patterns import normalize_lemma_formula, peel_implication, sexpr_head_args
 
 from problem_profiler import build_problem_profile
 from problem_profiler.induction_attempts import (
@@ -170,8 +170,10 @@ def _fill_structural_attempt(
     profile: ProblemProfile,
     binders: Sequence[Tuple[str, str]],
     matrix: str,
+    *,
+    forced_choice: Optional[Tuple[str, str]] = None,
 ) -> SchemeAttempt:
-    choice = select_induct_var(profile, binders, matrix)
+    choice = forced_choice if forced_choice is not None else select_induct_var(profile, binders, matrix)
     if choice is None:
         attempt.skipped = True
         attempt.skip_reason = "no_induct_var"
@@ -203,6 +205,130 @@ def _fill_structural_attempt(
     return attempt
 
 
+def generate_secondary_structural_candidate(
+    smt_text: str,
+    *,
+    exclude_var: str,
+    goal_name: str = "",
+    depth: int = 0,
+    nest_budget: int = 1,
+    current_goal: Optional[str] = None,
+) -> Optional[SchemeAttempt]:
+    """Build the next-best validated structural attempt excluding ``exclude_var``."""
+    profile = build_problem_profile(smt_text, problem_id=goal_name or "scheme")
+    if current_goal:
+        goal_raw = normalize_lemma_formula(current_goal)
+    else:
+        goal_raw = _goal_raw(profile)
+    if not goal_raw:
+        return None
+    binders, matrix = _split_forall(goal_raw)
+    if not matrix:
+        return None
+
+    for var, sort in select_induct_var_candidates(profile, binders, matrix, max_vars=3):
+        if var == exclude_var:
+            continue
+        att = _fill_structural_attempt(
+            SchemeAttempt(
+                goal_name=goal_name or "",
+                mode="structural",
+                depth=depth,
+                nest_budget=nest_budget,
+            ),
+            profile,
+            binders,
+            matrix,
+            forced_choice=(var, sort),
+        )
+        if not att.skipped and att.validated:
+            return att
+    return None
+
+
+def _resolve_measure_for_sort(
+    profile: ProblemProfile,
+    sort: str,
+    existing_mu: Optional[str],
+) -> Tuple[Optional[str], str, str, str]:
+    """Return ``(mu, ret_sort, prelude, skip_reason)`` for an ADT ``sort``."""
+    from .bridges import pick_or_synthesize_measure
+
+    if existing_mu:
+        fun_sorts = dict(profile.signature.get("fun_sorts") or {})
+        ret = str((fun_sorts.get(existing_mu) or {}).get("return_sort") or "Int")
+        prelude = ""
+        if ret != "Int":
+            prelude = _nat_to_int_prelude(profile, ret) or ""
+            if not prelude:
+                mu2, ret2, prelude2 = pick_or_synthesize_measure(profile, sort)
+                if mu2 and ret2 == "Int":
+                    return mu2, ret2, prelude2, ""
+                return None, "", "", f"no_nat_to_int:{ret}"
+        return existing_mu, ret, prelude, ""
+
+    mu, ret, prelude = pick_or_synthesize_measure(profile, sort)
+    if not mu:
+        return None, "", "", "no_measure_fun"
+    return mu, ret, prelude, ""
+
+
+def _measure_binder_candidates(
+    profile: ProblemProfile,
+    binders: Sequence[Tuple[str, str]],
+    matrix: str,
+) -> List[Tuple[str, str, Optional[str]]]:
+    """Ordered ``(var, sort, existing_mu)`` candidates across ADT binders (1 per sort).
+
+    Tries the primary measure/structural ADT binder first; if it yields no
+    concrete bridges (e.g. a multi-ADT goal whose first binder has no bridges
+    while a secondary ADT binder does), callers can fall through to the rest.
+    """
+    datatypes: Set[str] = set(profile.signature.get("datatypes") or [])
+    out: List[Tuple[str, str, Optional[str]]] = []
+    seen_sorts: Set[str] = set()
+
+    primary = select_induct_var_for_measure(profile, binders, matrix)
+    if primary is not None:
+        v, s, mu = primary
+        if s not in _INT_SORTS and s not in seen_sorts:
+            out.append((v, s, mu))
+            seen_sorts.add(s)
+
+    struct = select_induct_var(profile, binders, matrix)
+    if struct is not None:
+        v, s = struct
+        if s not in _INT_SORTS and s in datatypes and s not in seen_sorts:
+            out.append((v, s, select_measure_fun(profile, s)))
+            seen_sorts.add(s)
+
+    rec_positions = structural_rec_arg_positions(profile)
+    struct_funs = _structural_funs(profile)
+    conclusion = _matrix_conclusion(matrix)
+    rest: List[Tuple[int, int, int, str, str, Optional[str]]] = []
+    for idx, (var, sort) in enumerate(binders):
+        if sort not in datatypes or sort in _INT_SORTS or sort in seen_sorts:
+            continue
+        mu = select_measure_fun(profile, sort)
+        sc, _, _ = _adt_induct_score(
+            var,
+            sort,
+            matrix=matrix,
+            conclusion=conclusion,
+            struct_funs=struct_funs,
+            rec_positions=rec_positions,
+            binder_index=idx,
+        )
+        rest.append((1 if mu else 0, sc, -idx, var, sort, mu))
+    rest.sort(key=lambda t: (-t[0], -t[1], -t[2]))
+    for _, _, _, var, sort, mu in rest:
+        if sort in seen_sorts:
+            continue
+        seen_sorts.add(sort)
+        out.append((var, sort, mu))
+    return out
+
+
 def _fill_measure_attempt(
     attempt: SchemeAttempt,
     profile: ProblemProfile,
@@ -212,47 +338,59 @@ def _fill_measure_attempt(
     smt_text: str = "",
 ) -> SchemeAttempt:
     del smt_text
-    from .bridges import (
-        generate_bridge_obligations,
-        pick_or_synthesize_measure,
-    )
+    from .bridges import generate_bridge_obligations
 
-    choice = select_induct_var_for_measure(profile, binders, matrix)
-    prelude = ""
-    ret = "Int"
-    if choice is None:
-        # No existing μ: try structural induct var + synthesize list length.
-        struct = select_induct_var(profile, binders, matrix)
-        if struct is None:
-            attempt.skipped = True
-            attempt.skip_reason = "no_measure_induct_var"
-            return attempt
-        var, sort = struct
-        if sort in _INT_SORTS:
-            attempt.skipped = True
-            attempt.skip_reason = "no_measure_induct_var"
-            return attempt
-        mu, ret, prelude = pick_or_synthesize_measure(profile, sort)
+    candidates = _measure_binder_candidates(profile, binders, matrix)
+    if not candidates:
+        attempt.skipped = True
+        attempt.skip_reason = "no_measure_induct_var"
+        return attempt
+
+    chosen: Optional[Tuple[str, str, str, str, str, bool, List[SchemeObligation]]] = None
+    last_skip_reason = "no_measure_bridges"
+    first_meta: Optional[Tuple[str, str, str, str, str]] = None
+
+    for var, sort, existing_mu in candidates:
+        mu, ret, prelude, err_reason = _resolve_measure_for_sort(
+            profile, sort, existing_mu,
+        )
         if not mu:
-            attempt.skipped = True
-            attempt.skip_reason = "no_measure_fun"
-            return attempt
-    else:
-        var, sort, mu = choice
-        fun_sorts = dict(profile.signature.get("fun_sorts") or {})
-        ret = str((fun_sorts.get(mu) or {}).get("return_sort") or "Int")
-        if ret != "Int":
-            prelude = _nat_to_int_prelude(profile, ret) or ""
-            if not prelude:
-                # Fall back to synthesized Int length when Nat→Int unavailable.
-                mu2, ret2, prelude2 = pick_or_synthesize_measure(profile, sort)
-                if mu2 and ret2 == "Int":
-                    mu, ret, prelude = mu2, ret2, prelude2
-                else:
-                    attempt.skipped = True
-                    attempt.skip_reason = f"no_nat_to_int:{ret}"
-                    return attempt
+            if not first_meta:
+                last_skip_reason = err_reason or "no_measure_fun"
+            continue
+        if first_meta is None:
+            first_meta = (var, sort, mu, ret, prelude)
+        use_nat = bool(prelude) and "__scheme_nat_to_int" in prelude
+        bridges = generate_bridge_obligations(
+            profile,
+            binders=binders,
+            matrix=matrix,
+            induct_var=var,
+            induct_sort=sort,
+            measure_fun=mu,
+            measure_ret_sort=ret,
+            use_nat_to_int=use_nat,
+        )
+        if bridges:
+            chosen = (var, sort, mu, ret, prelude, use_nat, bridges)
+            break
 
+    if chosen is None:
+        if first_meta is not None:
+            var, sort, mu, ret, prelude = first_meta
+            attempt.induct_var = var
+            attempt.induct_sort = sort
+            attempt.measure_fun = mu
+            attempt.measure_ret_sort = ret
+            attempt.measure_prelude = prelude
+            if attempt.mode not in ("measure", "both"):
+                attempt.mode = "measure"
+            last_skip_reason = "no_measure_bridges"
+        attempt.skipped = True
+        attempt.skip_reason = last_skip_reason
+        return attempt
+
+    var, sort, mu, ret, prelude, use_nat, bridges = chosen
     attempt.induct_var = var
     attempt.induct_sort = sort
     attempt.measure_fun = mu
@@ -260,26 +398,6 @@ def _fill_measure_attempt(
     attempt.measure_prelude = prelude
     if attempt.mode not in ("measure", "both"):
         attempt.mode = "measure"
-
-    use_nat = bool(prelude) and "__scheme_nat_to_int" in prelude
-    bridges = generate_bridge_obligations(
-        profile,
-        binders=binders,
-        matrix=matrix,
-        induct_var=var,
-        induct_sort=sort,
-        measure_fun=mu,
-        measure_ret_sort=ret,
-        use_nat_to_int=use_nat,
-    )
-
-    if not bridges:
-        # No concrete descent/semantic bridges → skip measure.
-        # Abstract WF (∀y. μ(y)<μ(x)⇒P[y])⇒P[x] was tried earlier and did not
-        # help non-structural recursive goals; it is intentionally not emitted.
-        attempt.skipped = True
-        attempt.skip_reason = "no_measure_bridges"
-        return attempt
 
     nonneg = _generate_measure_nonneg(
         var, sort, mu, use_nat_to_int=use_nat,
@@ -434,7 +552,7 @@ def _measure_defn_score(profile: ProblemProfile, name: str, sort: str) -> int:
         raw = (rec.raw or "").strip()
         if not raw:
             continue
-        body = _strip_forall(raw)
+        body = peel_implication(_strip_forall(raw)).strip()
         if not body.startswith("(="):
             continue
         _eq, args = sexpr_head_args(body)
@@ -745,12 +863,12 @@ def _adt_induct_score(
     return (score, -binder_index, binder_index)
 
 
-def _best_adt_induct_var(
+def _rank_adt_induct_vars(
     candidates: Sequence[Tuple[str, str]],
     matrix: str,
     struct_funs: Set[str],
     rec_positions: Dict[str, Set[int]],
-) -> Tuple[str, str]:
+) -> List[Tuple[str, str]]:
     conclusion = _matrix_conclusion(matrix)
     ranked = sorted(
         enumerate(candidates),
@@ -765,27 +883,39 @@ def _best_adt_induct_var(
         ),
         reverse=True,
     )
-    return ranked[0][1]
+    return [pair for _, pair in ranked]
 
 
-def select_induct_var(
+def _best_adt_induct_var(
+    candidates: Sequence[Tuple[str, str]],
+    matrix: str,
+    struct_funs: Set[str],
+    rec_positions: Dict[str, Set[int]],
+) -> Tuple[str, str]:
+    return _rank_adt_induct_vars(candidates, matrix, struct_funs, rec_positions)[0]
+
+
+def select_induct_var_candidates(
     profile: ProblemProfile,
     binders: Sequence[Tuple[str, str]],
     matrix: str,
-) -> Optional[Tuple[str, str]]:
-    """Prefer structural-recursion ADT args; else Peano Int; skip non-structural.
+    *,
+    max_vars: int = 2,
+) -> List[Tuple[str, str]]:
+    """Return up to ``max_vars`` ranked structural induction variables.
 
-    Among several ADT binders, prefer those that occupy **recursive argument
-    positions** (from defining equations) of structural functions in the
-    goal conclusion — e.g. ``xs`` in ``(append xs ys)``, not parameter ``ys``.
+    The first element always matches ``select_induct_var``. Secondary variables
+    allow structural induction to fall back cleanly on multi-variable goals
+    (e.g. symmetric algebraic properties) when the primary axis does not close.
     """
+    if max_vars <= 0:
+        return []
     datatypes: Set[str] = set(profile.signature.get("datatypes") or [])
     struct_funs = _structural_funs(profile)
     nonstruct_funs = _nonstructural_funs(profile)
     goal_syms = _goal_symbols(profile)
     rec_positions = structural_rec_arg_positions(profile)
 
-    # ADT binders used by structural recursion in the goal matrix.
     adt_struct: List[Tuple[str, str]] = []
     adt_nonstruct_only: Set[str] = set()
     for var, sort in binders:
@@ -806,13 +936,23 @@ def select_induct_var(
         elif used_by_nonstruct and not used_by_struct:
             adt_nonstruct_only.add(var)
 
-    if adt_struct:
-        return _best_adt_induct_var(adt_struct, matrix, struct_funs, rec_positions)
+    out: List[Tuple[str, str]] = []
+    seen_vars: Set[str] = set()
 
-    # Fallback: ADT binder of a sort that has structural defs overall, even if
-    # the binder is not literally an arg of that fun head (e.g. goal uses the
-    # function on a compound term). Prefer binders whose sort appears in
-    # structural fun input sorts.
+    def _extend(pairs: Sequence[Tuple[str, str]]) -> None:
+        for v, s in pairs:
+            if v in seen_vars:
+                continue
+            seen_vars.add(v)
+            out.append((v, s))
+            if len(out) >= max_vars:
+                return
+
+    if adt_struct:
+        _extend(_rank_adt_induct_vars(adt_struct, matrix, struct_funs, rec_positions))
+        if len(out) >= max_vars:
+            return out
+
     fun_sorts = dict(profile.signature.get("fun_sorts") or {})
     struct_input_sorts: Set[str] = set()
     for fun in struct_funs:
@@ -822,12 +962,10 @@ def select_induct_var(
 
     adt_fallback: List[Tuple[str, str]] = []
     for var, sort in binders:
-        if sort not in datatypes:
+        if sort not in datatypes or var in seen_vars:
             continue
         if var in adt_nonstruct_only and sort not in struct_input_sorts:
             continue
-        # Skip sorts that only have non-structural recursion among goal-related
-        # functions and never appear as structural inputs.
         if sort not in struct_input_sorts and _sort_is_nonstructural_only(
             profile, sort, goal_syms
         ):
@@ -837,16 +975,38 @@ def select_induct_var(
 
     if adt_fallback:
         preferred = [(v, s) for v, s in adt_fallback if s in struct_input_sorts]
-        pool = preferred or list(adt_fallback)
-        return _best_adt_induct_var(pool, matrix, struct_funs, rec_positions)
+        rest = [(v, s) for v, s in adt_fallback if s not in struct_input_sorts]
+        if preferred:
+            _extend(_rank_adt_induct_vars(preferred, matrix, struct_funs, rec_positions))
+        if len(out) < max_vars and rest:
+            _extend(_rank_adt_induct_vars(rest, matrix, struct_funs, rec_positions))
+        if len(out) >= max_vars:
+            return out
 
-    # Int Peano when goal-related Int recursion uses the binder.
     int_ok = _int_binders_used_by_int_recursion(profile, binders, matrix)
-    for var, sort in binders:
-        if sort in _INT_SORTS and var in int_ok:
-            return (var, sort)
+    int_pairs = [
+        (var, sort) for var, sort in binders
+        if sort in _INT_SORTS and var in int_ok and var not in seen_vars
+    ]
+    if int_pairs:
+        _extend(int_pairs)
 
-    return None
+    return out[:max_vars]
+
+
+def select_induct_var(
+    profile: ProblemProfile,
+    binders: Sequence[Tuple[str, str]],
+    matrix: str,
+) -> Optional[Tuple[str, str]]:
+    """Prefer structural-recursion ADT args; else Peano Int; skip non-structural.
+
+    Among several ADT binders, prefer those that occupy **recursive argument
+    positions** (from defining equations) of structural functions in the
+    goal conclusion — e.g. ``xs`` in ``(append xs ys)``, not parameter ``ys``.
+    """
+    cands = select_induct_var_candidates(profile, binders, matrix, max_vars=1)
+    return cands[0] if cands else None
 
 
 def peek_structural_induct_sort(

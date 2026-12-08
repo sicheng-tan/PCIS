@@ -212,14 +212,6 @@ def run_scheme_round(
             bridge_primary=int(bool(getattr(attempt, "bridge_primary", False))),
         )
 
-    if not viable:
-        attempt = candidates[-1]
-        return SchemeRoundResult(
-            attempt=attempt,
-            close_parent=False,
-            nest_children=[],
-        )
-
     def _can_close(att: SchemeAttempt) -> bool:
         if getattr(att, "bridge_primary", False):
             return False
@@ -230,6 +222,91 @@ def run_scheme_round(
             and not att.gate_blocks_scheme()
             and not att.skipped
             and not att.validate_errors
+        )
+
+    # Secondary structural variable fallback: if the primary structural axis did
+    # not close (and we are in structural/both mode), try the next ranked
+    # structural induction variable once.
+    primary_struct_cand = next((a for a in candidates if not a.measure_fun), None)
+    struct_closed = any((not a.measure_fun) and _can_close(a) for a in viable)
+    if (
+        mode_l in ("structural", "both")
+        and primary_struct_cand is not None
+        and not struct_closed
+        and primary_struct_cand.induct_var
+    ):
+        from .generate import generate_secondary_structural_candidate
+
+        alt = generate_secondary_structural_candidate(
+            smt_content,
+            exclude_var=primary_struct_cand.induct_var,
+            goal_name=goal_name,
+            depth=depth,
+            nest_budget=nest_budget,
+            current_goal=current_goal,
+        )
+        if alt is not None:
+            sub_alt = work_dir / "cand_struct_alt"
+            if gate_on:
+                prove_goal_gate(
+                    alt,
+                    smt_content=smt_content,
+                    work_dir=sub_alt,
+                    goal_name=goal_name,
+                    prove_fn=prove_fn,
+                    timeout_s=GOAL_GATE_TIMEOUT_S,
+                    profiles=prove_profiles,
+                    enabled=True,
+                )
+                log_exp(
+                    "scheme_goal_gate",
+                    goal=goal_name,
+                    status=alt.goal_gate_status,
+                    elapsed=alt.goal_gate_elapsed,
+                    axis="struct_alt",
+                    measure="",
+                )
+            else:
+                alt.goal_gate_status = "off"
+
+            if not alt.gate_blocks_scheme():
+                prove_obligations(
+                    alt,
+                    smt_content=smt_content,
+                    work_dir=sub_alt,
+                    goal_name=goal_name,
+                    prove_fn=prove_fn,
+                    timeout_s=PROVE_TIMEOUT_S,
+                    profiles=prove_profiles,
+                )
+                alt_proved = sum(1 for o in alt.obligations if o.status == "proved")
+                log_exp(
+                    "scheme_prove_axis",
+                    goal=goal_name,
+                    axis="struct_alt",
+                    measure="",
+                    n=len(alt.obligations),
+                    n_proved=alt_proved,
+                    goal_gate=alt.goal_gate_status,
+                    bridge_primary=0,
+                )
+                existing_struct = next((a for a in viable if not a.measure_fun), None)
+                existing_proved = (
+                    sum(1 for o in existing_struct.obligations if o.status == "proved")
+                    if existing_struct is not None
+                    else -1
+                )
+                if _can_close(alt) or existing_struct is None or alt_proved > existing_proved:
+                    # Replace primary structural axis when secondary closes or proves strictly more.
+                    viable = [a for a in viable if a is not existing_struct]
+                    viable.insert(0, alt)
+
+    if not viable:
+        attempt = candidates[-1]
+        return SchemeRoundResult(
+            attempt=attempt,
+            close_parent=False,
+            nest_children=[],
         )
 
     # Prefer structural close when both axes fully succeed.

@@ -99,6 +99,9 @@ def setup_environment():
         os.getenv('REASONING_EFFORT'), 'REASONING_EFFORT'
     )
     max_tokens = _parse_optional_int(os.getenv('MAX_TOKENS'), 'MAX_TOKENS')
+    llm_temperature_schedule = _parse_temperature_schedule(
+        os.getenv('LLM_TEMPERATURE_SCHEDULE'), 'LLM_TEMPERATURE_SCHEDULE'
+    )
 
     # Proxy configuration
     if http_proxy and https_proxy:
@@ -168,11 +171,57 @@ def setup_environment():
         'ENABLE_THINKING': enable_thinking,
         'REASONING_EFFORT': reasoning_effort,
         'MAX_TOKENS': max_tokens,
+        'LLM_TEMPERATURE_SCHEDULE': llm_temperature_schedule,
     }
 
 
 _TRUE_VALUES = frozenset({"1", "true", "on", "yes"})
 _FALSE_VALUES = frozenset({"0", "false", "off", "no"})
+_SCHEDULE_OFF_VALUES = frozenset({"off", "false", "no", "none"})
+DEFAULT_LLM_TEMPERATURE_SCHEDULE = (0.2, 0.9)
+
+
+def _parse_temperature_schedule(raw, name):
+    """Parse comma-separated tiered temperatures (default ``(0.2, 0.9)``).
+
+    Set ``off`` / ``false`` / ``none`` to disable tiered scheduling and keep
+    the model's fixed base temperature.
+    """
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_LLM_TEMPERATURE_SCHEDULE
+    text = str(raw).strip()
+    if text.lower() in _SCHEDULE_OFF_VALUES:
+        return None
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    if not parts:
+        return DEFAULT_LLM_TEMPERATURE_SCHEDULE
+    vals = []
+    for p in parts:
+        try:
+            v = float(p)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} entries must be floats (got {raw!r})") from exc
+        if not (0.0 <= v <= 2.0):
+            raise ValueError(f"{name} entries must be in [0.0, 2.0] (got {v!r})")
+        vals.append(v)
+    return tuple(vals)
+
+
+def temperature_for_attempt(config, attempt_index: int = 1, *, retry_step: int = 0):
+    """Return tiered temperature for 1-based ``attempt_index`` + ``retry_step``.
+
+    Returns ``None`` when ``LLM_TEMPERATURE_SCHEDULE`` is disabled.
+    """
+    if isinstance(config, dict) and "LLM_TEMPERATURE_SCHEDULE" in config:
+        sched = config.get("LLM_TEMPERATURE_SCHEDULE")
+    else:
+        sched = _parse_temperature_schedule(
+            os.getenv("LLM_TEMPERATURE_SCHEDULE"), "LLM_TEMPERATURE_SCHEDULE"
+        )
+    if not sched:
+        return None
+    idx = max(0, int(attempt_index) - 1) + max(0, int(retry_step))
+    return float(sched[min(idx, len(sched) - 1)])
 
 
 def _parse_optional_bool(raw, name):

@@ -179,3 +179,44 @@ def test_llm_call_kwargs_qwen_vs_deepseek() -> None:
         "thinking": {"type": "enabled"},
         "reasoning_effort": "low",
     }
+
+
+def test_tiered_temperature_schedule_and_invoke() -> None:
+    from env_config import (
+        DEFAULT_LLM_TEMPERATURE_SCHEDULE,
+        _parse_temperature_schedule,
+        temperature_for_attempt,
+    )
+    from llm_time_budget import invoke_configured_chat
+
+    assert _parse_temperature_schedule(None, "LLM_TEMPERATURE_SCHEDULE") == DEFAULT_LLM_TEMPERATURE_SCHEDULE
+    assert DEFAULT_LLM_TEMPERATURE_SCHEDULE == (0.2, 0.9)
+    assert _parse_temperature_schedule("off", "LLM_TEMPERATURE_SCHEDULE") is None
+    assert _parse_temperature_schedule("0.1, 0.5, 0.85", "LLM_TEMPERATURE_SCHEDULE") == (0.1, 0.5, 0.85)
+
+    cfg = {"LLM_TEMPERATURE_SCHEDULE": DEFAULT_LLM_TEMPERATURE_SCHEDULE}
+    assert temperature_for_attempt(cfg, 1) == 0.2
+    assert temperature_for_attempt(cfg, 2) == 0.9
+    assert temperature_for_attempt(cfg, 3) == 0.9
+    assert temperature_for_attempt(cfg, 1, retry_step=1) == 0.9
+    assert temperature_for_attempt({"LLM_TEMPERATURE_SCHEDULE": None}, 1) is None
+
+    seen = []
+
+    class _FakeLLM:
+        def invoke(self, messages, **kwargs):
+            seen.append(kwargs.get("temperature"))
+            return "ok"
+
+    resp, _ = invoke_configured_chat(_FakeLLM(), [{"role": "user", "content": "hi"}], cfg, temperature=0.2)
+    assert resp == "ok"
+    assert seen == [0.2]
+
+    class _NoKwLLM:
+        def invoke(self, messages):
+            seen.append("nokw")
+            return "ok2"
+
+    resp2, _ = invoke_configured_chat(_NoKwLLM(), [{"role": "user", "content": "hi"}], cfg, temperature=0.2)
+    assert resp2 == "ok2"
+    assert seen == [0.2, "nokw"]

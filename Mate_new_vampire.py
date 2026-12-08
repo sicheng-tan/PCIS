@@ -9,7 +9,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Tuple, Optional, Dict, Any, Sequence, Set
 from logger_config import setup_colored_logger
-from env_config import setup_environment, setup_model
+from env_config import setup_environment, setup_model, temperature_for_attempt
 from vampire_runner import (
     run_vampire_with_timeout,
     run_vampire,
@@ -1329,6 +1329,8 @@ def generate_lemmas_with_llm(
     current_formula: Optional[str] = None,
     extra_user: Optional[str] = None,
     skip_hint_refresh: bool = False,
+    attempt_index: int = 1,
+    retry_step: int = 0,
 ) -> List[str]:
     """Generate lemmas with the LLM. When diagnosis_only, only judge whether the current goal is invalid.
 
@@ -1375,7 +1377,14 @@ def generate_lemmas_with_llm(
             if str(item.get("role") or "") == "user"
         )
         try:
-            response, budget = invoke_configured_chat(llm, call_messages, config)
+            call_temp = temperature_for_attempt(
+                config,
+                1 if diagnosis_only else attempt_index,
+                retry_step=0 if diagnosis_only else (retry_step + call_i),
+            )
+            response, budget = invoke_configured_chat(
+                llm, call_messages, config, temperature=call_temp,
+            )
             if budget.apply:
                 log_exp(
                     "llm_budget",
@@ -2066,6 +2075,7 @@ def quick_run(
     extracted_asserts: List[str] = []
     screen_budget = llm_screen_retries()
 
+    node_attempt_index = len(failed_data.get("exp_attempts") or []) + 1
     for screen_round in range(1 + screen_budget):
         extracted_asserts = generate_lemmas_with_llm(
             smt_content, prompt_strategy, goal_smt_file, base_path, goal_smt_name,
@@ -2074,6 +2084,8 @@ def quick_run(
             current_formula=original_forall,
             extra_user=extra_user,
             skip_hint_refresh=skip_hint_refresh,
+            attempt_index=node_attempt_index,
+            retry_step=screen_round,
         )
         if not extracted_asserts:
             if screen_round == 1:

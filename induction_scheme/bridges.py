@@ -422,7 +422,7 @@ def _is_syntactically_nonincreasing(
     for rec in profile.formulas:
         if rec.role == "goal" or rec.role_source in ("lemma_library", "attempt_feedback"):
             continue
-        body = _strip_forall(rec.raw)
+        body = peel_implication(_strip_forall(rec.raw)).strip()
         if not body.startswith("(="):
             continue
         _eq, args = sexpr_head_args(body)
@@ -766,7 +766,7 @@ def _find_peano_add_op(profile: ProblemProfile, nat_sort: str) -> Optional[str]:
         for rec in profile.formulas:
             if rec.role == "goal" or rec.role_source in ("lemma_library", "attempt_feedback"):
                 continue
-            body = _strip_forall(rec.raw)
+            body = peel_implication(_strip_forall(rec.raw)).strip()
             if not body.startswith("(="):
                 continue
             _eq, args = sexpr_head_args(body)

@@ -181,13 +181,36 @@ def test_alpha_invariance_on_real_benchmarks() -> None:
         ("autoproof", "standard", "sort_NMSortTDIsSort"),
         ("autoproof", "standard", "sort_BubSortCount"),
         ("autoproof", "standard", "sort_SSortIsSort"),
+        ("dtt", "dtt-leon", "heap-goal9"),
         ("dtt", "dtt-leon", "heap-goal10"),
         ("dtt", "dtt-clam", "goal20"),
+        ("dtt", "dtt-isa", "goal19"),
+        ("dtt", "dtt-isa", "goal64"),
     ]
     for parts in targets:
         p = _BENCH.joinpath(*parts) / "template.smt2"
         if p.exists():
             _assert_alpha_invariant(p.read_text(encoding="utf-8"), "/".join(parts))
+
+
+def test_guarded_defining_eq_nonincreasing_and_multi_adt_measure_fallback() -> None:
+    """Guarded Int-LIA defining eqs (`=> (>= x 0) (= ...)`) and multi-ADT fallback."""
+    p19 = _BENCH / "dtt" / "dtt-isa" / "goal19" / "template.smt2"
+    if p19.exists():
+        cands = generate_scheme_candidates(p19.read_text(encoding="utf-8"), goal_name="g19", mode="both")
+        meas = [c for c in cands if c.measure_fun]
+        assert meas, "Expected measure axis for guarded drop in dtt-isa/goal19"
+        assert any(o.ctor == "descent_drop" for o in meas[0].obligations)
+
+    ph9 = _BENCH / "dtt" / "dtt-leon" / "heap-goal9" / "template.smt2"
+    if ph9.exists():
+        cands = generate_scheme_candidates(ph9.read_text(encoding="utf-8"), goal_name="h9", mode="both")
+        meas = [c for c in cands if c.measure_fun]
+        assert meas, "Expected measure axis fallback to secondary ADT binder Heap"
+        assert meas[0].induct_sort == "Heap"
+        assert meas[0].measure_fun == "hsize"
+        ctors = {o.ctor for o in meas[0].obligations}
+        assert {"mu_hom_base", "mu_hom_step", "mu_lt"} <= ctors
 
 
 def test_rejects_uninterpreted_measure_and_multi_arg_ops() -> None:

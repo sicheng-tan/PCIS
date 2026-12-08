@@ -1044,6 +1044,53 @@ def test_scheme_sat_marks_invalid_and_harvests() -> None:
             assert mate.load_failed_lemmas(tmp2, "template")["invalid_lemmas"] == []
 
 
+def test_secondary_structural_var_fallback_closes_when_primary_fails() -> None:
+    """When primary structural var fails to close, dispatch tries 2nd ranked var."""
+    smt = """
+(set-logic UFDT)
+(declare-datatypes ((Nat 0)) (((Z) (S (p Nat)))))
+(declare-fun plus (Nat Nat) Nat)
+(assert (forall ((y Nat)) (= (plus Z y) y)))
+(assert (forall ((x Nat) (y Nat)) (= (plus (S x) y) (S (plus x y)))))
+; proof goal
+(assert (not (forall ((x Nat) (y Nat)) (= (plus x y) (plus y x)))))
+; proof goal end
+(check-sat)
+"""
+    from induction_scheme.generate import select_induct_var_candidates
+    from problem_profiler import build_problem_profile
+
+    prof = build_problem_profile(smt)
+    cands = select_induct_var_candidates(
+        prof, [("x", "Nat"), ("y", "Nat")], "(= (plus x y) (plus y x))", max_vars=2
+    )
+    assert [v for v, _ in cands] == ["x", "y"]
+
+    def prove_fn(path, timeout, profiles):
+        name = str(path)
+        if "cand_struct_alt" in name:
+            return MagicMock(proved=True, status="unsat", elapsed=0.05)
+        if "goal_gate" in name:
+            return MagicMock(proved=True, status="unsat", elapsed=0.05)
+        return MagicMock(proved=False, status="timeout", elapsed=0.1)
+
+    with patch.dict(os.environ, {"INDUCTION_SCHEME_GOAL_GATE": "on"}):
+        with tempfile.TemporaryDirectory() as tmp:
+            rr = run_scheme_round(
+                smt_content=smt,
+                goal_name="comm",
+                work_dir=Path(tmp),
+                mode="structural",
+                prove_fn=prove_fn,
+                do_prove=True,
+                nest_budget=0,
+                max_depth=3,
+            )
+    assert rr.close_parent is True
+    assert rr.attempt.induct_var == "y"
+    assert rr.attempt.all_proved()
+
+
 def main() -> int:
     tests = [
         test_flags_default_off,
@@ -1076,7 +1123,8 @@ def main() -> int:
         test_synthesize_adt_size_binary_tree_not_list_len,
         test_scheme_measure_prelude_upgrades_ufdt_logic,
         test_synthesize_list_len_snoc_recursive_first,
-        test_descent_name_covers_remove_prefix,
+        test_syntactic_nonincreasing_without_name_heuristics,
+        test_secondary_structural_var_fallback_closes_when_primary_fails,
         test_qsort_emits_descent_not_isort_templates,
         test_heap_r1_r2_bridges_goal10_12_13,
         test_measure_obligations_do_not_nest,
