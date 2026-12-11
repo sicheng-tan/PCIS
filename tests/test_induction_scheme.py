@@ -1091,6 +1091,80 @@ def test_secondary_structural_var_fallback_closes_when_primary_fails() -> None:
     assert rr.attempt.all_proved()
 
 
+def test_synthetic_measure_gated_to_nonstructural_recursion() -> None:
+    """Pure-ADT structural recursion must not synthesize Int size measures."""
+    for bench in ("regexp_PlusIdempotent", "rotate_snoc_self"):
+        path = Path(f"benchmarks/preprocessed/autoproof/standard/{bench}/template.smt2")
+        if not path.exists():
+            continue
+        smt = path.read_text(encoding="utf-8")
+        att = generate_scheme(smt, goal_name=bench, mode="measure")
+        assert att.skipped, f"{bench} should skip synthetic measure, got {att.measure_fun}"
+        assert not att.measure_fun and not att.obligations, (att.measure_fun, len(att.obligations))
+
+
+def test_secondary_structural_not_adopted_on_partial_or_deep_subgoal() -> None:
+    """Secondary structural fallback only runs at depth=0 and only adopts full closure."""
+    smt = """
+(set-logic UFDT)
+(declare-datatypes ((Nat 0)) (((Z) (S (p Nat)))))
+(declare-fun plus (Nat Nat) Nat)
+(assert (forall ((y Nat)) (= (plus Z y) y)))
+(assert (forall ((x Nat) (y Nat)) (= (plus (S x) y) (S (plus x y)))))
+; proof goal
+(assert (not (forall ((x Nat) (y Nat)) (= (plus x y) (plus y x)))))
+; proof goal end
+(check-sat)
+"""
+    calls = []
+
+    def prove_partial(path, timeout, profiles):
+        name = str(path)
+        calls.append(name)
+        if "goal_gate" in name:
+            return MagicMock(proved=True, status="unsat", elapsed=0.05)
+        # Alternate proves only base case (partial), primary proves 0.
+        if "cand_struct_alt" in name and "base" in name:
+            return MagicMock(proved=True, status="unsat", elapsed=0.05)
+        return MagicMock(proved=False, status="timeout", elapsed=0.1)
+
+    with patch.dict(os.environ, {"INDUCTION_SCHEME_GOAL_GATE": "on"}):
+        with tempfile.TemporaryDirectory() as tmp:
+            rr = run_scheme_round(
+                smt_content=smt,
+                goal_name="comm_partial",
+                work_dir=Path(tmp),
+                mode="structural",
+                prove_fn=prove_partial,
+                do_prove=True,
+                depth=0,
+                nest_budget=0,
+                max_depth=3,
+            )
+    assert rr.close_parent is False
+    # Partial secondary must NOT replace primary 'x'.
+    assert rr.attempt.induct_var == "x"
+    assert any("cand_struct_alt" in c for c in calls)
+
+    # At depth >= 1, secondary structural fallback must not run at all.
+    calls.clear()
+    with patch.dict(os.environ, {"INDUCTION_SCHEME_GOAL_GATE": "on"}):
+        with tempfile.TemporaryDirectory() as tmp:
+            rr_deep = run_scheme_round(
+                smt_content=smt,
+                goal_name="comm_deep",
+                work_dir=Path(tmp),
+                mode="structural",
+                prove_fn=prove_partial,
+                do_prove=True,
+                depth=1,
+                nest_budget=0,
+                max_depth=3,
+            )
+    assert rr_deep.close_parent is False
+    assert not any("cand_struct_alt" in c for c in calls)
+
+
 def main() -> int:
     tests = [
         test_flags_default_off,
@@ -1125,6 +1199,8 @@ def main() -> int:
         test_synthesize_list_len_snoc_recursive_first,
         test_syntactic_nonincreasing_without_name_heuristics,
         test_secondary_structural_var_fallback_closes_when_primary_fails,
+        test_synthetic_measure_gated_to_nonstructural_recursion,
+        test_secondary_structural_not_adopted_on_partial_or_deep_subgoal,
         test_qsort_emits_descent_not_isort_templates,
         test_heap_r1_r2_bridges_goal10_12_13,
         test_measure_obligations_do_not_nest,

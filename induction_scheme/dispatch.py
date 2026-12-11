@@ -224,13 +224,15 @@ def run_scheme_round(
             and not att.validate_errors
         )
 
-    # Secondary structural variable fallback: if the primary structural axis did
-    # not close (and we are in structural/both mode), try the next ranked
-    # structural induction variable once.
+    # Secondary structural variable fallback: at root depth, if the primary
+    # structural axis did not close (and we are in structural/both mode), try
+    # the next ranked structural induction variable once, adopting it only if
+    # it actually closes the goal (never pinning partial cases into Lib).
     primary_struct_cand = next((a for a in candidates if not a.measure_fun), None)
     struct_closed = any((not a.measure_fun) and _can_close(a) for a in viable)
     if (
-        mode_l in ("structural", "both")
+        depth == 0
+        and mode_l in ("structural", "both")
         and primary_struct_cand is not None
         and not struct_closed
         and primary_struct_cand.induct_var
@@ -291,13 +293,9 @@ def run_scheme_round(
                     bridge_primary=0,
                 )
                 existing_struct = next((a for a in viable if not a.measure_fun), None)
-                existing_proved = (
-                    sum(1 for o in existing_struct.obligations if o.status == "proved")
-                    if existing_struct is not None
-                    else -1
-                )
-                if _can_close(alt) or existing_struct is None or alt_proved > existing_proved:
-                    # Replace primary structural axis when secondary closes or proves strictly more.
+                if _can_close(alt):
+                    # Adopt secondary structural axis only when it actually closes the goal;
+                    # never pin partial cases of an alternate variable into the shared library.
                     viable = [a for a in viable if a is not existing_struct]
                     viable.insert(0, alt)
 

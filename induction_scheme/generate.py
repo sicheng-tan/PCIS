@@ -246,6 +246,39 @@ def generate_secondary_structural_candidate(
     return None
 
 
+def _has_nonstructural_recursion_for_sort(
+    profile: ProblemProfile,
+    sort: str,
+) -> bool:
+    """True when goal-closure F_G contains a non-structural recursive_call over ``sort``.
+
+    Synthesizing a fresh Int size measure (``__scheme_list_len`` / ``__scheme_adt_size``)
+    introduces LIA axioms into otherwise pure-ADT (UFDT) problems; we restrict
+    synthetic measures to sorts involved in non-structural recursion while keeping
+    all existing signature measures (``len``, ``hsize``, etc.) always eligible.
+    """
+    from .bridges import _goal_symbol_closure
+
+    closure = set(_goal_symbol_closure(profile))
+    fun_sorts = dict(profile.signature.get("fun_sorts") or {})
+
+    for fact in profile.recursion_structure:
+        if fact.kind != "recursive_call":
+            continue
+        funs = [f for f in fact.function.split("/") if f]
+        if closure and not any(f in closure for f in funs):
+            continue
+        for f in funs:
+            sig = fun_sorts.get(f) or {}
+            if sort in (sig.get("inputs") or []):
+                return True
+        for peer in list(fact.bridge_peers or []):
+            sig = fun_sorts.get(peer) or {}
+            if sort in (sig.get("inputs") or []) or sig.get("return_sort") == sort:
+                return True
+    return False
+
+
 def _resolve_measure_for_sort(
     profile: ProblemProfile,
     sort: str,
@@ -261,11 +294,15 @@ def _resolve_measure_for_sort(
         if ret != "Int":
             prelude = _nat_to_int_prelude(profile, ret) or ""
             if not prelude:
-                mu2, ret2, prelude2 = pick_or_synthesize_measure(profile, sort)
-                if mu2 and ret2 == "Int":
-                    return mu2, ret2, prelude2, ""
+                if _has_nonstructural_recursion_for_sort(profile, sort):
+                    mu2, ret2, prelude2 = pick_or_synthesize_measure(profile, sort)
+                    if mu2 and ret2 == "Int":
+                        return mu2, ret2, prelude2, ""
                 return None, "", "", f"no_nat_to_int:{ret}"
         return existing_mu, ret, prelude, ""
+
+    if not _has_nonstructural_recursion_for_sort(profile, sort):
+        return None, "", "", "no_measure_fun_structural_only"
 
     mu, ret, prelude = pick_or_synthesize_measure(profile, sort)
     if not mu:
