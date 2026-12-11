@@ -270,11 +270,11 @@ def _has_nonstructural_recursion_for_sort(
             continue
         for f in funs:
             sig = fun_sorts.get(f) or {}
-            if sort in (sig.get("inputs") or []):
+            if sort in (sig.get("input_sorts") or []):
                 return True
         for peer in list(fact.bridge_peers or []):
             sig = fun_sorts.get(peer) or {}
-            if sort in (sig.get("inputs") or []) or sig.get("return_sort") == sort:
+            if sort in (sig.get("input_sorts") or []) or sig.get("return_sort") == sort:
                 return True
     return False
 
