@@ -13,6 +13,10 @@ _PROOF_GOAL_BLOCK = re.compile(
     r";\s*proof goal\b[^\n]*\n(?P<body>.*?);\s*proof goal end\b",
     re.IGNORECASE | re.DOTALL,
 )
+_PROVED_LIBRARY_BLOCK = re.compile(
+    r";\s*proved lemma library\b[^\n]*\n.*?;\s*proved lemma library end\b[^\n]*\n?",
+    re.IGNORECASE | re.DOTALL,
+)
 
 _SKIP_HEADS = frozenset({
     "set-logic", "set-option", "set-info", "check-sat", "exit",
@@ -122,7 +126,9 @@ def _strip_outer_not(term: str) -> Tuple[str, bool]:
 def parse_smt_profile(smt_text: str, *, problem_id: str = "") -> ProblemProfile:
     """Build a formula index and signature from SMT-LIB2 text (no TPTP)."""
     profile = ProblemProfile(problem_id=problem_id or "")
-    text = smt_text or ""
+    # Strip injected PCR lemma library / synthetic measure preludes so proved
+    # lemmas are never misclassified as input function defining equations.
+    text = _PROVED_LIBRARY_BLOCK.sub("\n", smt_text or "")
     functions: List[str] = []
     sorts: List[str] = []
     fun_sorts: Dict[str, Dict[str, object]] = {}

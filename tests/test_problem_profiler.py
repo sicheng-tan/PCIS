@@ -793,3 +793,27 @@ def test_list_goal_int_element_binder_not_induction_candidate() -> None:
     gated = gate_profile_for_prompt(profile)
     block = format_profile_prompt_block(gated)
     assert "var=`x`:`Int`" not in block
+
+
+def test_proved_lemma_library_not_parsed_as_defining_equation() -> None:
+    """Injected `; proved lemma library` axioms must not create fake recursive_call facts."""
+    smt = """(set-logic UFDT)
+(declare-datatypes ((R 0)) (((Nil) (Eps) (Plus (p0 R) (p1 R)))))
+(declare-fun plus (R R) R)
+(declare-fun step (R) R)
+(assert (forall ((x R) (y R)) (= (plus x y) (ite (is-Nil x) y (ite (is-Nil y) x (Plus x y))))))
+(assert (forall ((x R)) (= (step x) (ite (is-Plus x) (plus (step (p0 x)) (step (p1 x))) Nil))))
+; proved lemma library
+; lib_1
+(assert (forall ((x R) (y R)) (= (plus (step x) (step y)) (plus (step y) (step x)))))
+; proved lemma library end
+; proof goal
+(assert (not (forall ((p R) (q R)) (= (plus p q) (plus q p)))))
+; proof goal end
+(check-sat)
+"""
+    profile = build_problem_profile(smt, problem_id="lib_strip")
+    assert not any(f.kind == "recursive_call" for f in profile.recursion_structure)
+    assert not any(
+        "(plus (step x) (step y))" in rec.raw for rec in profile.formulas
+    )
