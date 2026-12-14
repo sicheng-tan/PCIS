@@ -2056,19 +2056,23 @@ def quick_run(
                 current_goal=original_forall,
                 nest_budget=scheme_nest_budget,
                 scheme_only=False,
+                base_path=base_path,
                 **_scheme_prove,
             )
         except Exception as exc:
             logging.warning("INDUCTION_SCHEME start failed: %s", exc)
             scheme_session = None
 
-    # Attach last scheme μ prelude so LLM lemmas using __scheme_* parse under
-    # the same background as the scheme prompt (and validity / usefulness).
+    # Attach last scheme μ prelude ONLY when a proved substantive obligation uses
+    # __scheme_* helpers (prevents upgrading pure UFDT to UFDTLIA on 0-bridge runs).
     try:
-        from induction_scheme.ledger import latest_scheme_attempt
+        from induction_scheme.ledger import (
+            attempt_needs_measure_prelude,
+            latest_scheme_attempt,
+        )
 
         _att = latest_scheme_attempt(failed_data, goal_name=goal_smt_name)
-        if _att and (_att.measure_prelude or "").strip():
+        if attempt_needs_measure_prelude(_att):
             solver_content = merge_scheme_prelude_into_smt(
                 solver_content, _att.measure_prelude,
             )
@@ -2889,6 +2893,7 @@ def _prove_run_body(
             from induction_scheme.mate_glue import (
                 scheme_prove_kwargs_for_backend,
                 try_frontier_backup_at_node_end,
+                try_incremental_scheme_close_at_node_end,
             )
             from induction_scheme.ledger import latest_scheme_attempt
 
@@ -2909,6 +2914,20 @@ def _prove_run_body(
                 base_path,
                 add_patterns=False,
             )
+            if try_incremental_scheme_close_at_node_end(
+                load_failed=lambda: load_failed_lemmas(base_path, base_name),
+                save_failed=lambda d: save_failed_lemmas(base_path, base_name, d),
+                smt_content=solver_content,
+                goal_name=base_name,
+                work_dir=Path(base_path),
+                set_outcome=lambda **kw: _set_node_outcome(
+                    base_path, base_name, **kw
+                ),
+                base_path=base_path,
+                depth=depth,
+                **_scheme_prove,
+            ):
+                return _done(True, "scheme_incremental")
             if try_frontier_backup_at_node_end(
                 load_failed=lambda: load_failed_lemmas(base_path, base_name),
                 save_failed=lambda d: save_failed_lemmas(base_path, base_name, d),

@@ -82,6 +82,19 @@ class SchemeAttempt:
             return False
         return all(o.status == "proved" for o in self.obligations)
 
+    def structural_all_proved(self) -> bool:
+        """True when all primary structural base/step obligations are proved."""
+        if not self.obligations or not self.validated:
+            return False
+        if any(o.validate_errors for o in self.obligations):
+            return False
+        primary_struct = [
+            o for o in self.obligations
+            if o.kind in ("base", "step")
+            and not str(o.obl_id or "").startswith("struct_")
+        ]
+        return bool(primary_struct) and all(o.status == "proved" for o in primary_struct)
+
     def goal_gate_ok(self) -> bool:
         """Whether the optional G-gate allows closing (off/skipped count as ok)."""
         if self.goal_gate_status in ("off", "skipped", "proved"):
@@ -164,3 +177,5 @@ class SchemeRoundResult:
     formulas_for_usefulness: List[str] = field(default_factory=list)  # always empty
     # Other axes short-proved in the same round (e.g. measure beside structural).
     side_attempts: List[SchemeAttempt] = field(default_factory=list)
+    # True when this round incrementally re-proved only open obligations of a cached attempt.
+    incremental: bool = False

@@ -48,14 +48,27 @@ def problem_profiler_min_attempt() -> int:
         return 1
 
 
+_FAILED_ATTEMPT_KINDS = frozenset({
+    "useless",
+    "obligation_tree",
+    "invalid",
+    "empty",
+})
+
+
 def problem_profiler_trigger() -> str:
     """When to inject relative to usefulness history.
 
     ``always`` (default): inject whenever attempt ≥ MIN_ATTEMPT.
     ``after_useless``: also require the last finished ``exp_attempts`` entry to
     have ``kind == "useless"``.
+    ``after_failed``: trigger after any failed attempt (including
+    ``obligation_tree`` where subgoals failed, ``useless``, ``invalid``, or
+    ``empty``).
     """
     raw = (os.getenv("PROBLEM_PROFILER_TRIGGER") or "always").strip().lower()
+    if raw in ("after_failed", "after_fail", "failed", "after_attempt"):
+        return "after_failed"
     if raw in ("after_useless", "useless", "last_useless"):
         return "after_useless"
     return "always"
@@ -73,12 +86,16 @@ def should_inject_problem_profiler(failed_data: Optional[dict] = None) -> bool:
     current_attempt = attempts_done + 1
     if current_attempt < problem_profiler_min_attempt():
         return False
-    if problem_profiler_trigger() == "always":
+    trigger = problem_profiler_trigger()
+    if trigger == "always":
         return True
     if attempts_done == 0:
         return False
     last = attempts[-1] if isinstance(attempts[-1], dict) else {}
-    return str(last.get("kind") or "") == "useless"
+    last_kind = str(last.get("kind") or "")
+    if trigger == "after_failed":
+        return last_kind in _FAILED_ATTEMPT_KINDS
+    return last_kind == "useless"
 
 
 def induction_scheme_enabled() -> bool:
@@ -100,10 +117,14 @@ def induction_scheme_mode() -> str:
 
 
 def induction_scheme_trigger() -> str:
-    """``always`` | ``after_useless`` (default)."""
+    """``always`` | ``root_always`` | ``after_failed`` | ``after_useless`` (default)."""
     raw = (os.getenv("INDUCTION_SCHEME_TRIGGER") or "after_useless").strip().lower()
     if raw in ("always", "on"):
         return "always"
+    if raw in ("root_always", "root-always", "root"):
+        return "root_always"
+    if raw in ("after_failed", "after_fail", "failed", "after_attempt"):
+        return "after_failed"
     return "after_useless"
 
 
@@ -129,12 +150,33 @@ def induction_scheme_nest_policy() -> str:
     return "cross_sort"
 
 
+def induction_scheme_frontier_backup_enabled() -> bool:
+    """Optional node-end frontier backup re-prove (default off; superseded by root finish)."""
+    return _flag_enabled("INDUCTION_SCHEME_FRONTIER_BACKUP", default="off")
+
+
+def induction_scheme_pin_base_enabled() -> bool:
+    """Whether root-level proved structural ``base@C`` cases are pinned to global Lib (default off)."""
+    return _flag_enabled("INDUCTION_SCHEME_PIN_BASE", default="off")
+
+
 def should_run_induction_scheme(
     failed_data: Optional[dict] = None,
     *,
     scheme_only: bool = False,
+    depth: Optional[int] = None,
+    goal_name: Optional[str] = None,
+    lib_count: Optional[int] = None,
 ) -> bool:
-    """Whether this node/attempt should start a scheme generate+prove round."""
+    """Whether this node/attempt should start a scheme generate+prove round.
+
+    When ``trigger == "root_always"``, root nodes (``depth == 0``) launch
+    Phase 1 on Attempt 1 overlapped with the LLM call, while child nodes
+    (``depth > 0`` or unspecified) stay on ``after_useless``.
+    When ``goal_name`` and ``lib_count`` are provided, skips redundant re-runs
+    on the same node if a scheme round already completed for ``goal_name`` and
+    the lemma library has not grown since that round finished.
+    """
     if not induction_scheme_enabled():
         return False
     if scheme_only:
@@ -143,12 +185,37 @@ def should_run_induction_scheme(
     attempts = data.get("exp_attempts") or []
     if not isinstance(attempts, list):
         attempts = []
-    if induction_scheme_trigger() == "always":
-        return True
-    if not attempts:
-        return False
-    last = attempts[-1] if isinstance(attempts[-1], dict) else {}
-    return str(last.get("kind") or "") == "useless"
+    trigger = induction_scheme_trigger()
+    if trigger == "always":
+        pass
+    elif trigger == "root_always":
+        if depth == 0:
+            pass
+        else:
+            if not attempts:
+                return False
+            last = attempts[-1] if isinstance(attempts[-1], dict) else {}
+            if str(last.get("kind") or "") != "useless":
+                return False
+    else:
+        if not attempts:
+            return False
+        last = attempts[-1] if isinstance(attempts[-1], dict) else {}
+        last_kind = str(last.get("kind") or "")
+        if trigger == "after_failed":
+            if last_kind not in _FAILED_ATTEMPT_KINDS:
+                return False
+        elif last_kind != "useless":
+            return False
+    if goal_name and lib_count is not None:
+        last_counts = data.get("scheme_last_lib_count")
+        if isinstance(last_counts, dict) and goal_name in last_counts:
+            try:
+                if int(last_counts[goal_name]) >= int(lib_count):
+                    return False
+            except Exception:
+                pass
+    return True
 
 
 def unproved_not_invalid_enabled() -> bool:

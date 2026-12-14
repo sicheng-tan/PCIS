@@ -817,3 +817,139 @@ def test_proved_lemma_library_not_parsed_as_defining_equation() -> None:
     assert not any(
         "(plus (step x) (step y))" in rec.raw for rec in profile.formulas
     )
+
+
+def test_profiler_trigger_after_failed() -> None:
+    """after_failed fires after obligation_tree (failed subgoals) as well as useless."""
+    with patch.dict(os.environ, {
+        "PROBLEM_PROFILER": "on",
+        "PROBLEM_PROFILER_MIN_ATTEMPT": "2",
+        "PROBLEM_PROFILER_TRIGGER": "after_failed",
+    }):
+        assert problem_profiler_trigger() == "after_failed"
+        assert should_inject_problem_profiler({}) is False
+        assert should_inject_problem_profiler({"exp_attempts": []}) is False
+        assert should_inject_problem_profiler({
+            "exp_attempts": [{"kind": "obligation_tree"}],
+        }) is True
+        assert should_inject_problem_profiler({
+            "exp_attempts": [{"kind": "useless"}],
+        }) is True
+        assert should_inject_problem_profiler({
+            "exp_attempts": [{"kind": "invalid"}],
+        }) is True
+        assert should_inject_problem_profiler({
+            "exp_attempts": [{"kind": "empty"}],
+        }) is True
+
+
+def test_profiler_detects_simultaneous_and_multi_arg_recursion() -> None:
+    bin_smt = Path(
+        "benchmarks/preprocessed/autoproof/standard/bin_plus/template.smt2"
+    ).read_text(encoding="utf-8")
+    bin_prof = build_problem_profile(bin_smt, problem_id="bin_plus")
+    plus_fact = next(
+        f for f in bin_prof.recursion_structure
+        if f.function == "plus" and f.kind == "structural_recursion"
+    )
+    assert plus_fact.rec_arg_positions == [0, 1]
+    assert plus_fact.simultaneous_recursion is True
+    assert plus_fact.accumulator_positions == []
+    bin_block = format_profile_prompt_block(gate_profile_for_prompt(bin_prof))
+    assert "simultaneous recursion on args 0, 1" in bin_block
+
+    # Ordinary single-arg structural recursion stays clean (no multi-arg / accumulator tag).
+    plus2_fact = next(
+        f for f in bin_prof.recursion_structure
+        if f.function == "plus2" and f.kind == "structural_recursion"
+    )
+    assert plus2_fact.rec_arg_positions == [0]
+    assert plus2_fact.simultaneous_recursion is False
+    assert plus2_fact.accumulator_positions == []
+
+    add3_smt = Path(
+        "benchmarks/preprocessed/autoproof/standard/weird_nat_add3_assoc1/template.smt2"
+    ).read_text(encoding="utf-8")
+    add3_prof = build_problem_profile(add3_smt, problem_id="add3")
+    add3_fact = next(
+        f for f in add3_prof.recursion_structure
+        if f.function == "add3" and f.kind == "structural_recursion"
+    )
+    assert add3_fact.rec_arg_positions == [0, 1]
+    assert add3_fact.simultaneous_recursion is False
+    assert add3_fact.accumulator_positions == []
+    add3_block = format_profile_prompt_block(gate_profile_for_prompt(add3_prof))
+    assert "multi-arg recursion on args 0, 1" in add3_block
+
+
+def test_profiler_detects_accumulator_state_args() -> None:
+    # 1. Selector/tester style: recognise(step(x, head y), tail y)
+    reg_smt = Path(
+        "benchmarks/preprocessed/autoproof/standard/regexp_RecPlus/template.smt2"
+    ).read_text(encoding="utf-8")
+    reg_prof = build_problem_profile(reg_smt, problem_id="regexp_RecPlus")
+    rec_fact = next(
+        f for f in reg_prof.recursion_structure
+        if f.function == "recognise" and f.kind == "structural_recursion"
+    )
+    assert rec_fact.rec_arg_positions == [1]
+    assert rec_fact.accumulator_positions == [0]
+    assert rec_fact.accumulator_ops == ["step"]
+    reg_block = format_profile_prompt_block(gate_profile_for_prompt(reg_prof))
+    assert "state/accumulator arg 0 updated via `step`" in reg_block
+
+    # 2. Tree flatten2(x, y): acc arg 1 updated via cons
+    flat_smt = Path(
+        "benchmarks/preprocessed/autoproof/standard/tree_Flatten2/template.smt2"
+    ).read_text(encoding="utf-8")
+    flat_prof = build_problem_profile(flat_smt, problem_id="tree_Flatten2")
+    flat_fact = next(
+        f for f in flat_prof.recursion_structure
+        if f.function == "flatten2" and f.kind == "structural_recursion"
+    )
+    assert flat_fact.rec_arg_positions == [0]
+    assert flat_fact.accumulator_positions == [1]
+    assert flat_fact.accumulator_ops == ["cons"]
+    flat_block = format_profile_prompt_block(gate_profile_for_prompt(flat_prof))
+    assert "state/accumulator arg 1 updated via `cons`" in flat_block
+
+    # 3. Rotate(x, y): acc arg 1 updated via snoc
+    rot_smt = Path(
+        "benchmarks/preprocessed/autoproof/standard/rotate_snoc_self/template.smt2"
+    ).read_text(encoding="utf-8")
+    rot_prof = build_problem_profile(rot_smt, problem_id="rotate_snoc_self")
+    rot_fact = next(
+        f for f in rot_prof.recursion_structure
+        if f.function == "rotate" and f.kind == "structural_recursion"
+    )
+    assert rot_fact.rec_arg_positions == [0]
+    assert rot_fact.accumulator_positions == [1]
+    assert rot_fact.accumulator_ops == ["snoc"]
+    # snoc itself must NOT be flagged as having an accumulator.
+    snoc_fact = next(
+        f for f in rot_prof.recursion_structure
+        if f.function == "snoc" and f.kind == "structural_recursion"
+    )
+    assert snoc_fact.rec_arg_positions == [1]
+    assert snoc_fact.accumulator_positions == []
+
+    # 4. Constructor-pattern LHS style: revacc(cons(h, t), acc) = revacc(t, cons(h, acc))
+    ctor_smt = """(set-logic UFDT)
+(declare-datatypes ((Lst 0)) (((nil) (cons (head Int) (tail Lst)))))
+(declare-fun revacc (Lst Lst) Lst)
+(assert (forall ((acc Lst)) (= (revacc nil acc) acc)))
+(assert (forall ((h Int) (t Lst) (acc Lst))
+  (= (revacc (cons h t) acc) (revacc t (cons h acc)))))
+; proof goal
+(assert (not (forall ((xs Lst)) (= (revacc (revacc xs nil) nil) xs))))
+; proof goal end
+(check-sat)
+"""
+    ctor_prof = build_problem_profile(ctor_smt, problem_id="revacc")
+    revacc_fact = next(
+        f for f in ctor_prof.recursion_structure
+        if f.function == "revacc" and f.kind == "structural_recursion"
+    )
+    assert revacc_fact.rec_arg_positions == [0]
+    assert revacc_fact.accumulator_positions == [1]
+    assert revacc_fact.accumulator_ops == ["cons"]

@@ -73,6 +73,39 @@ def test_flags_default_off() -> None:
     }):
         assert should_run_induction_scheme({}) is True
 
+    with patch.dict(os.environ, {
+        "INDUCTION_SCHEME": "on",
+        "INDUCTION_SCHEME_TRIGGER": "after_failed",
+    }):
+        assert induction_scheme_trigger() == "after_failed"
+        assert should_run_induction_scheme({}) is False
+        assert should_run_induction_scheme({"exp_attempts": []}) is False
+        assert should_run_induction_scheme({
+            "exp_attempts": [{"kind": "obligation_tree"}],
+        }) is True
+        assert should_run_induction_scheme({
+            "exp_attempts": [{"kind": "useless"}],
+        }) is True
+        assert should_run_induction_scheme({
+            "exp_attempts": [{"kind": "invalid"}],
+        }) is True
+
+    with patch.dict(os.environ, {
+        "INDUCTION_SCHEME": "on",
+        "INDUCTION_SCHEME_TRIGGER": "root_always",
+    }):
+        assert induction_scheme_trigger() == "root_always"
+        # Root runs on Attempt 1 (empty exp_attempts), child waits for useless.
+        assert should_run_induction_scheme({}, depth=0) is True
+        assert should_run_induction_scheme({"exp_attempts": []}, depth=0) is True
+        assert should_run_induction_scheme({}, depth=1) is False
+        assert should_run_induction_scheme(
+            {"exp_attempts": [{"kind": "obligation_tree"}]}, depth=1
+        ) is False
+        assert should_run_induction_scheme(
+            {"exp_attempts": [{"kind": "useless"}]}, depth=1
+        ) is True
+
 
 def test_generate_list_len_app() -> None:
     smt = _load("list_len_app.smt2")
@@ -228,8 +261,196 @@ def test_profiler_replaces_known_induction() -> None:
         diag = format_scheme_prompt_block(failed)
         assert "INDUCTION SCHEME" in diag
         assert "Proved structural" in diag
+        assert "Open structural" not in diag
         assert "timeout" not in diag.lower() or "timeout" not in diag
         assert att.induct_var in diag
+
+
+def test_two_phase_incremental_scheme_reprove() -> None:
+    """Phase 1 generates once; Phase 2 incrementally re-proves ONLY open obligations when LLM adds to Lib."""
+    from induction_scheme.mate_glue import (
+        barrier_and_finalize,
+        maybe_start_scheme_session,
+        try_incremental_scheme_close_at_node_end,
+    )
+    from proof_context_reuse.obligation_tree import add_proved_lemma
+
+    smt = _load("list_len_app.smt2")
+    with tempfile.TemporaryDirectory() as tmp:
+        with patch.dict(
+            os.environ,
+            {
+                "INDUCTION_SCHEME": "on",
+                "INDUCTION_SCHEME_MODE": "structural",
+                "INDUCTION_SCHEME_TRIGGER": "after_useless",
+                "INDUCTION_SCHEME_GOAL_GATE": "on",
+                "INDUCTION_SCHEME_NEST": "off",
+                "LEMMA_LIBRARY": "on",
+            },
+        ):
+            phase1_calls = []
+
+            def prove_phase1(path, timeout, profiles):
+                name = Path(path).name
+                phase1_calls.append(name)
+                if "goal_gate" in name or "base_" in name:
+                    return MagicMock(proved=True, status="unsat", elapsed=0.05)
+                return MagicMock(proved=False, status="timeout", elapsed=0.1)
+
+            failed = {"exp_attempts": [{"kind": "useless"}]}
+
+            # Phase 1: runs once, proves base + goal_gate, leaves step open.
+            sess1 = maybe_start_scheme_session(
+                failed_data=failed,
+                smt_content=smt,
+                goal_name="template",
+                work_dir=Path(tmp),
+                depth=0,
+                max_depth=3,
+                base_path=tmp,
+                prove_fn=prove_phase1,
+            )
+            assert sess1 is not None
+            saved = [failed]
+            rr1 = barrier_and_finalize(
+                sess1,
+                load_failed=lambda: saved[0],
+                save_failed=lambda d: saved.__setitem__(0, d),
+                usefulness_succeeded=False,
+                base_path=tmp,
+                depth=0,
+            )
+            assert rr1 is not None and not rr1.incremental and not rr1.close_parent
+            failed = saved[0]
+            assert any("goal_gate" in c for c in phase1_calls)
+            assert any("base_" in c for c in phase1_calls)
+            assert any("step_" in c for c in phase1_calls)
+
+            # Without new LLM lemmas in Lib → skipped (even after another useless attempt).
+            assert maybe_start_scheme_session(
+                failed_data=failed,
+                smt_content=smt,
+                goal_name="template",
+                work_dir=Path(tmp),
+                depth=0,
+                max_depth=3,
+                base_path=tmp,
+                prove_fn=prove_phase1,
+            ) is None
+
+            # Adding a scheme:* pin must NOT trigger Phase 2 self-rerun.
+            add_proved_lemma(tmp, "(= 1 1)", origin="scheme:template:mu_x", role="pin")
+            assert maybe_start_scheme_session(
+                failed_data=failed,
+                smt_content=smt,
+                goal_name="template",
+                work_dir=Path(tmp),
+                depth=0,
+                max_depth=3,
+                base_path=tmp,
+                prove_fn=prove_phase1,
+            ) is None
+
+            # Adding an LLM lemma → child (depth=1) still never re-runs, root (depth=0) runs Phase 2!
+            add_proved_lemma(
+                tmp,
+                "(forall ((xs Lst)) (= (append xs nil) xs))",
+                origin="template_1",
+                role="local",
+            )
+            assert maybe_start_scheme_session(
+                failed_data=failed,
+                smt_content=smt,
+                goal_name="template",
+                work_dir=Path(tmp),
+                depth=1,
+                max_depth=3,
+                base_path=tmp,
+                prove_fn=prove_phase1,
+            ) is None
+
+            phase2_calls = []
+
+            def prove_phase2(path, timeout, profiles):
+                name = Path(path).name
+                phase2_calls.append(name)
+                return MagicMock(proved=True, status="unsat", elapsed=0.05)
+
+            sess2 = maybe_start_scheme_session(
+                failed_data=failed,
+                smt_content=smt,
+                goal_name="template",
+                work_dir=Path(tmp),
+                depth=0,
+                max_depth=3,
+                base_path=tmp,
+                prove_fn=prove_phase2,
+            )
+            assert sess2 is not None
+            saved2 = [failed]
+            rr2 = barrier_and_finalize(
+                sess2,
+                load_failed=lambda: saved2[0],
+                save_failed=lambda d: saved2.__setitem__(0, d),
+                usefulness_succeeded=False,
+                base_path=tmp,
+                depth=0,
+            )
+            assert rr2 is not None and rr2.incremental is True
+            assert rr2.close_parent is True
+            # Phase 2 must ONLY prove the open step — NOT goal_gate and NOT already-proved base!
+            assert phase2_calls and all("step_" in c for c in phase2_calls), phase2_calls
+            assert not any("goal_gate" in c or "base_" in c for c in phase2_calls)
+            assert saved2[0].get("scheme_pending_close", {}).get("reason") == "incremental_reprove"
+
+            # Node-end incremental check also closes merged both-mode attempts even if a side measure obl is open.
+            att_both = SchemeAttempt(
+                goal_name="g_end",
+                induct_var="xs",
+                induct_sort="Lst",
+                validated=True,
+                goal_gate_status="proved",
+                bridge_primary=True,
+                obligations=[
+                    SchemeObligation(
+                        obl_id="base_nil", kind="base", ctor="nil",
+                        formula="(= 0 0)", induct_var="xs", induct_sort="Lst",
+                        validated=True, status="proved",
+                    ),
+                    SchemeObligation(
+                        obl_id="step_cons", kind="step", ctor="cons",
+                        formula="(forall ((xs Lst)) (= xs xs))",
+                        induct_var="xs", induct_sort="Lst",
+                        validated=True, status="failed",
+                    ),
+                    SchemeObligation(
+                        obl_id="meas_mu_hom", kind="measure", ctor="mu_hom_step",
+                        formula="(forall ((xs Lst)) (= (len xs) (len xs)))",
+                        induct_var="xs", induct_sort="Lst",
+                        validated=True, status="failed",
+                    ),
+                ],
+            )
+            end_state = [
+                {
+                    "scheme_attempts": [att_both.to_dict()],
+                    "scheme_last_llm_lib_count": {"g_end": 0},
+                }
+            ]
+            outcomes = []
+            closed = try_incremental_scheme_close_at_node_end(
+                load_failed=lambda: end_state[0],
+                save_failed=lambda d: end_state.__setitem__(0, d),
+                smt_content=smt,
+                goal_name="g_end",
+                work_dir=Path(tmp),
+                set_outcome=lambda **kw: outcomes.append(kw),
+                base_path=tmp,
+                depth=0,
+                prove_fn=prove_phase2,
+            )
+            assert closed is True
+            assert outcomes and outcomes[0].get("reason") == "incremental_reprove"
 
 
 def test_scheme_prompt_includes_measure_prelude_smt() -> None:
@@ -903,16 +1124,21 @@ def test_library_prompt_filters_current_scheme_only() -> None:
 
 
 def test_harvest_scheme_proved_stores_measure_prelude() -> None:
-    """Scheme pins that use __scheme_* must carry measure_prelude into the library."""
-    from induction_scheme.ledger import harvest_scheme_proved_to_library
+    """Root harvest pins measure bridges (+ companion nonneg) with prelude; skips child/step/wf/standalone-nonneg."""
+    from induction_scheme.ledger import (
+        attempt_needs_measure_prelude,
+        harvest_scheme_proved_to_library,
+    )
     from proof_context_reuse.obligation_tree import inject_library_axioms, load_lemma_library
 
     prelude = (
         "(declare-fun __scheme_nat_to_int (Nat) Int)\n"
         "(assert (= (__scheme_nat_to_int zero) 0))\n"
     )
-    formula = "(forall ((x Lst)) (>= (__scheme_nat_to_int (len x)) 0))"
-    plain = "(forall ((n Nat)) (= n n))"
+    nonneg_f = "(forall ((x Lst)) (>= (__scheme_nat_to_int (len x)) 0))"
+    bridge_f = "(forall ((x Lst) (y Lst)) (= (__scheme_nat_to_int (len (append x y))) (+ (__scheme_nat_to_int (len x)) (__scheme_nat_to_int (len y)))))"
+    plain_base = "(forall ((n Nat)) (= n n))"
+    plain_step = "(forall ((n Nat)) (=> (= n n) (= (succ n) (succ n))))"
     att = SchemeAttempt(
         goal_name="template",
         induct_var="xs",
@@ -924,7 +1150,16 @@ def test_harvest_scheme_proved_stores_measure_prelude() -> None:
                 obl_id="measure_nonneg",
                 kind="measure",
                 ctor="nonneg",
-                formula=formula,
+                formula=nonneg_f,
+                induct_var="xs",
+                induct_sort="Lst",
+                status="proved",
+            ),
+            SchemeObligation(
+                obl_id="mu_hom_step",
+                kind="measure",
+                ctor="mu_hom_step",
+                formula=bridge_f,
                 induct_var="xs",
                 induct_sort="Lst",
                 status="proved",
@@ -933,7 +1168,16 @@ def test_harvest_scheme_proved_stores_measure_prelude() -> None:
                 obl_id="base_nil",
                 kind="base",
                 ctor="nil",
-                formula=plain,
+                formula=plain_base,
+                induct_var="xs",
+                induct_sort="Lst",
+                status="proved",
+            ),
+            SchemeObligation(
+                obl_id="step_cons",
+                kind="step",
+                ctor="cons",
+                formula=plain_step,
                 induct_var="xs",
                 induct_sort="Lst",
                 status="proved",
@@ -955,21 +1199,99 @@ def test_harvest_scheme_proved_stores_measure_prelude() -> None:
 (assert (not true))
 ; proof goal end
 """
-    with tempfile.TemporaryDirectory() as tmp:
+    assert attempt_needs_measure_prelude(att) is True
+
+    # 1. Child subgoal (depth > 0) must never pin into global library.
+    with tempfile.TemporaryDirectory() as tmp_child:
         with patch.dict(os.environ, {"LEMMA_LIBRARY": "on"}):
-            n = harvest_scheme_proved_to_library(att, tmp, depth=1)
-            assert n == 2  # nonneg + base; wf skipped
+            assert harvest_scheme_proved_to_library(att, tmp_child, depth=1) == 0
+            assert load_lemma_library(tmp_child) == []
+
+    # 2. Root depth=0, default PIN_BASE=off: measure bridge + companion nonneg pinned; base/step/wf skipped.
+    with tempfile.TemporaryDirectory() as tmp:
+        with patch.dict(os.environ, {"LEMMA_LIBRARY": "on", "INDUCTION_SCHEME_PIN_BASE": "off"}):
+            n = harvest_scheme_proved_to_library(att, tmp, depth=0)
+            assert n == 2
             items = load_lemma_library(tmp)
             by_f = {i["formula"]: i for i in items}
-            assert formula in by_f
-            assert by_f[formula].get("prelude", "").strip().startswith(
+            assert bridge_f in by_f and nonneg_f in by_f
+            assert plain_base not in by_f and plain_step not in by_f
+            assert by_f[bridge_f].get("prelude", "").strip().startswith(
                 "(declare-fun __scheme_nat_to_int"
             )
-            assert plain in by_f
-            assert not str(by_f[plain].get("prelude") or "").strip()
             out = inject_library_axioms(smt, items)
             assert "(declare-fun __scheme_nat_to_int (Nat) Int)" in out
-            assert formula in out or "(__scheme_nat_to_int (len x))" in out
+
+    # 3. Root depth=0, PIN_BASE=on: root base also pinned (no prelude); step/wf still skipped.
+    with tempfile.TemporaryDirectory() as tmp_base:
+        with patch.dict(os.environ, {"LEMMA_LIBRARY": "on", "INDUCTION_SCHEME_PIN_BASE": "on"}):
+            n = harvest_scheme_proved_to_library(att, tmp_base, depth=0)
+            assert n == 3
+            items = load_lemma_library(tmp_base)
+            by_f = {i["formula"]: i for i in items}
+            assert plain_base in by_f and plain_step not in by_f
+            assert not str(by_f[plain_base].get("prelude") or "").strip()
+
+    # 4. Standalone nonneg without any substantive measure bridge: not pinned and no prelude merge.
+    att_nonneg_only = SchemeAttempt(
+        goal_name="template",
+        induct_var="xs",
+        induct_sort="Lst",
+        validated=True,
+        measure_prelude=prelude,
+        obligations=[att.obligations[0]],
+    )
+    assert attempt_needs_measure_prelude(att_nonneg_only) is False
+    with tempfile.TemporaryDirectory() as tmp_nn:
+        with patch.dict(os.environ, {"LEMMA_LIBRARY": "on"}):
+            assert harvest_scheme_proved_to_library(att_nonneg_only, tmp_nn, depth=0) == 0
+
+
+def test_same_node_scheme_dedup_and_frontier_default_off() -> None:
+    """Same node skips redundant scheme re-runs while Lib is unchanged; frontier backup defaults off."""
+    from exp_flags import induction_scheme_frontier_backup_enabled
+    from induction_scheme.mate_glue import library_for_prompt, try_frontier_backup_at_node_end
+
+    with patch.dict(os.environ, {
+        "INDUCTION_SCHEME": "on",
+        "INDUCTION_SCHEME_TRIGGER": "after_failed",
+    }):
+        failed = {"exp_attempts": [{"kind": "useless"}]}
+        assert should_run_induction_scheme(failed, goal_name="template", lib_count=0) is True
+        failed["scheme_last_lib_count"] = {"template": 2}
+        # Same Lib count (including after scheme's own harvest) → skip redundant re-run.
+        assert should_run_induction_scheme(failed, goal_name="template", lib_count=2) is False
+        # Lib grew (LLM proved a helper lemma) → allow re-run.
+        assert should_run_induction_scheme(failed, goal_name="template", lib_count=3) is True
+        # Different goal_name still runs.
+        assert should_run_induction_scheme(failed, goal_name="sub_1", lib_count=2) is True
+
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("INDUCTION_SCHEME_FRONTIER_BACKUP", None)
+        assert induction_scheme_frontier_backup_enabled() is False
+        called = []
+        ok = try_frontier_backup_at_node_end(
+            load_failed=lambda: {},
+            save_failed=lambda d: None,
+            smt_content="",
+            goal_name="g",
+            work_dir=Path(tempfile.mkdtemp()),
+            had_success_child=True,
+            set_outcome=lambda **k: None,
+            prove_fn=lambda *a, **k: called.append(a),
+        )
+        assert ok is False and not called
+
+    # Prompt library hides historical scheme base/nonneg pins, keeps measure bridges & LLM lemmas.
+    lib = [
+        {"id": "lib_1", "formula": "(= (f nil) nil)", "origin": "scheme:g:base_nil"},
+        {"id": "lib_2", "formula": "(forall ((x Lst)) (>= (len x) 0))", "origin": "scheme:g:measure_nonneg"},
+        {"id": "lib_3", "formula": "(forall ((x Lst)) (= (len (rev x)) (len x)))", "origin": "scheme:g:mu_hom_rev"},
+        {"id": "lib_4", "formula": "(forall ((x Lst)) (= (rev (rev x)) x))", "origin": "llm"},
+    ]
+    with patch.dict(os.environ, {"INDUCTION_SCHEME": "on", "INDUCTION_SCHEME_PROMPT": "on"}):
+        shown = library_for_prompt(lib, {}, goal_name="g")
+    assert [r["id"] for r in shown] == ["lib_3", "lib_4"]
 
 
 def test_scheme_sat_marks_invalid_and_harvests() -> None:
@@ -1178,6 +1500,7 @@ def main() -> int:
         test_skip_heap_nonstructural,
         test_scheme_not_in_usefulness_c,
         test_profiler_replaces_known_induction,
+        test_two_phase_incremental_scheme_reprove,
         test_scheme_prompt_flag_off_suppresses_block,
         test_scheme_prompt_includes_measure_prelude_smt,
         test_dispatch_close_after_attempt_not_midway,
@@ -1208,6 +1531,7 @@ def main() -> int:
         test_cross_sort_allows_queue_to_lst,
         test_library_prompt_filters_current_scheme_only,
         test_harvest_scheme_proved_stores_measure_prelude,
+        test_same_node_scheme_dedup_and_frontier_default_off,
         test_scheme_sat_marks_invalid_and_harvests,
     ]
     failed = 0

@@ -261,3 +261,33 @@ def test_ignores_irrelevant_prelude_nonincreasing_funs() -> None:
     assert "descent_filter" not in ctors
     assert "descent_delete" not in ctors
     assert "mu_hom_step" in ctors
+
+
+def test_alpha_invariance_profiler_arg_roles() -> None:
+    """Simultaneous recursion and accumulator/state-arg profiling are α-invariant."""
+    cases = [
+        ("autoproof/standard/bin_plus/template.smt2", "plus"),
+        ("autoproof/standard/regexp_RecPlus/template.smt2", "recognise"),
+        ("autoproof/standard/tree_Flatten2/template.smt2", "flatten2"),
+        ("autoproof/standard/rotate_snoc_self/template.smt2", "rotate"),
+    ]
+    for rel, fun in cases:
+        smt = (_BENCH / rel).read_text(encoding="utf-8")
+        renamed_smt, mapping = _alpha_rename_smt(smt)
+        p0 = build_problem_profile(smt, problem_id=f"{fun}_orig")
+        p1 = build_problem_profile(renamed_smt, problem_id=f"{fun}_ren")
+
+        f0 = next(
+            f for f in p0.recursion_structure
+            if f.function == fun and f.kind == "structural_recursion"
+        )
+        rfun = mapping[fun]
+        f1 = next(
+            f for f in p1.recursion_structure
+            if f.function == rfun and f.kind == "structural_recursion"
+        )
+        assert f0.rec_arg_positions == f1.rec_arg_positions, (fun, f0, f1)
+        assert f0.simultaneous_recursion == f1.simultaneous_recursion, (fun, f0, f1)
+        assert f0.accumulator_positions == f1.accumulator_positions, (fun, f0, f1)
+        expected_ops = sorted(mapping.get(op, op) for op in f0.accumulator_ops)
+        assert f1.accumulator_ops == expected_ops, (fun, f1.accumulator_ops, expected_ops)

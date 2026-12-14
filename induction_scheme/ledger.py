@@ -104,6 +104,28 @@ def harvest_scheme_refuted_to_invalid(
     return n
 
 
+def attempt_needs_measure_prelude(attempt: Optional[SchemeAttempt]) -> bool:
+    """True only when a proved substantive obligation mentions ``__scheme_*`` helpers.
+
+    Prevents merging ``__scheme_*`` axioms (and upgrading pure UFDT to UFDTLIA)
+    when a measure attempt proved zero substantive bridges.
+    """
+    if attempt is None or attempt.skipped or not (attempt.measure_prelude or "").strip():
+        return False
+    try:
+        from proof_context_reuse.obligation_tree import scheme_helpers_in_text
+    except Exception:
+        return "__scheme_" in (attempt.measure_prelude or "")
+    for obl in attempt.obligations:
+        if obl.status != "proved":
+            continue
+        if obl.ctor in ("wf", "nonneg"):
+            continue
+        if obl.formula and scheme_helpers_in_text(obl.formula):
+            return True
+    return False
+
+
 def harvest_scheme_proved_to_library(
     attempt: SchemeAttempt,
     base_path: Optional[str],
@@ -111,14 +133,21 @@ def harvest_scheme_proved_to_library(
     depth: int = 0,
     attempt_n: int = 0,
 ) -> int:
-    """Pin scheme-proved obligations into the lemma library (skip abstract WF).
+    """Pin reusable root-level scheme bridges into the global lemma library.
 
-    Measure / synth obligations that mention ``__scheme_*`` helpers also store
-    ``attempt.measure_prelude`` so library inject can declare those helpers.
+    Policy:
+    - Never pin child subgoal obligations (``depth > 0``) into the global library.
+    - Never pin ``wf`` shells or unclosed structural ``step`` obligations.
+    - Always pin proved substantive ``measure`` bridges (descent / μ-hom / invariant).
+    - Pin ``nonneg`` only when at least one substantive ``measure`` bridge was proved.
+    - Pin root structural ``base`` cases only when ``INDUCTION_SCHEME_PIN_BASE=on``.
     """
     if not base_path or not attempt or attempt.skipped:
         return 0
+    if depth > 0:
+        return 0
     try:
+        from exp_flags import induction_scheme_pin_base_enabled
         from proof_context_reuse.obligation_tree import (
             add_proved_lemma,
             lemma_library_enabled,
@@ -128,13 +157,26 @@ def harvest_scheme_proved_to_library(
         return 0
     if not lemma_library_enabled():
         return 0
+    pin_base = induction_scheme_pin_base_enabled()
+    has_substantive_measure = any(
+        o.kind == "measure"
+        and o.status == "proved"
+        and o.ctor not in ("wf", "nonneg")
+        and (o.formula or "").strip()
+        for o in attempt.obligations
+    )
     prelude = (attempt.measure_prelude or "").strip()
     n = 0
     for obl in attempt.obligations:
         if obl.status != "proved" or not (obl.formula or "").strip():
             continue
-        # Abstract WF is an induction principle shell, not a reusable lemma.
         if obl.ctor == "wf":
+            continue
+        if obl.kind == "step":
+            continue
+        if obl.kind == "base" and not pin_base:
+            continue
+        if obl.kind == "measure" and obl.ctor == "nonneg" and not has_substantive_measure:
             continue
         formula = obl.formula
         need_prelude = bool(prelude and scheme_helpers_in_text(formula))
@@ -175,17 +217,35 @@ def scheme_prompt_formulas(
     return out
 
 
+def _is_low_signal_scheme_pin(item: Any) -> bool:
+    """Hide trivial historical scheme base/nonneg pins from the LLM Library view."""
+    if not isinstance(item, dict):
+        return False
+    origin = str(item.get("origin") or "")
+    if not origin.startswith("scheme:"):
+        return False
+    parts = origin.split(":")
+    obl_id = parts[-1].lower() if parts else ""
+    return (
+        obl_id.startswith("base_")
+        or obl_id == "nonneg"
+        or obl_id.endswith("_nonneg")
+    )
+
+
 def filter_library_excluding_current_scheme(
     library: Sequence[Any],
     failed_data: Optional[dict],
     *,
     goal_name: Optional[str] = None,
 ) -> List[Any]:
-    """Drop library rows that duplicate the current node's scheme prompt block.
+    """Drop library rows that duplicate the current node's scheme prompt block
+    or are low-signal historical scheme base/nonneg pins.
 
-    Ancestor ``scheme:…`` pins stay. SMT injection is unchanged (full library).
+    Substantive ancestor ``scheme:…`` measure pins stay. SMT injection is
+    unchanged (full library).
     """
-    items = list(library or [])
+    items = [item for item in (library or []) if not _is_low_signal_scheme_pin(item)]
     if not items:
         return items
     formulas = scheme_prompt_formulas(failed_data, goal_name=goal_name)
@@ -254,9 +314,10 @@ def format_scheme_prompt_block(
         for pl in prelude.splitlines():
             lines.append(f"  {pl}" if pl.strip() else "  ")
     if struct_proved:
+        pvar = struct_proved[0].induct_var or att.induct_var
         lines.append(
             "  Proved structural cases "
-            f"(induction on `{att.induct_var}` — safe to reuse):"
+            f"(induction on `{pvar}` — safe to reuse):"
         )
         for o in struct_proved[:8]:
             if o.formula:

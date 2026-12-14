@@ -41,6 +41,11 @@ class RecursionFact:
     link_peers: List[str] = field(default_factory=list)
     # Non-structural self-call peers; not overwritten by links.
     bridge_peers: List[str] = field(default_factory=list)
+    # Structural recursion argument roles (purely syntactic, α-renaming invariant).
+    rec_arg_positions: List[int] = field(default_factory=list)
+    simultaneous_recursion: bool = False
+    accumulator_positions: List[int] = field(default_factory=list)
+    accumulator_ops: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

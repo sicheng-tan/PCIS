@@ -13,15 +13,18 @@ from exp_flags import (
 )
 from proof_context_reuse.lemma_harvest import write_negated_lemma_smt
 
-from .constants import NEST
+from .constants import MAX_INCREMENTAL_REPROVES, NEST
 from .dispatch import (
     SchemeSession,
     consume_pending_scheme_close,
     finalize_after_attempt,
     frontier_backup_prove,
+    open_obligation_ids_for_reprove,
     pop_scheme_dispatch,
+    run_incremental_scheme_reprove,
     run_nest_children,
     run_scheme_round,
+    start_incremental_scheme_session,
     start_scheme_session,
 )
 from .ledger import (
@@ -62,6 +65,34 @@ def scheme_prove_kwargs_for_backend(backend: str) -> dict:
     }
 
 
+def _count_llm_lemmas(base_path: Optional[str]) -> int:
+    """Count non-scheme (LLM/PCR-proved) lemmas currently in the shared library."""
+    if not base_path:
+        return 0
+    try:
+        from proof_context_reuse.obligation_tree import (
+            lemma_library_enabled,
+            load_lemma_library,
+        )
+        if not lemma_library_enabled():
+            return 0
+        items = load_lemma_library(base_path) or []
+        return sum(
+            1
+            for item in items
+            if not str((item or {}).get("origin") or "").startswith("scheme:")
+        )
+    except Exception:
+        return 0
+
+
+def _cached_attempt_for_goal(failed_data: Optional[dict], goal_name: str):
+    att = latest_scheme_attempt(failed_data, goal_name=goal_name)
+    if att is not None and att.goal_name == goal_name:
+        return att
+    return None
+
+
 def maybe_start_scheme_session(
     *,
     failed_data: dict,
@@ -73,21 +104,72 @@ def maybe_start_scheme_session(
     current_goal: Optional[str] = None,
     nest_budget: int = NEST,
     scheme_only: bool = False,
+    base_path: Optional[str] = None,
     prove_fn: Optional[ProveFn] = None,
     profiles: Optional[Sequence[str]] = None,
 ) -> Optional[SchemeSession]:
-    if not should_run_induction_scheme(failed_data, scheme_only=scheme_only):
+    """Two-phase decoupled GSE launcher.
+
+    - Phase 1 (no cached attempt for ``goal_name``): profile + generate + gate +
+      initial short-prove ONCE (gated by ``INDUCTION_SCHEME_TRIGGER``).
+    - Phase 2 (cached attempt exists): child nodes (``depth > 0``) never re-run;
+      root node (``depth == 0``) incrementally re-proves ONLY remaining open
+      obligations whenever ``Lib`` gains new non-scheme (LLM) lemmas, up to
+      ``MAX_INCREMENTAL_REPROVES`` times.
+    """
+    if not induction_scheme_enabled():
         return None
-    # Depth already at limit: still allow generate+prove, but nest will be denied.
-    return start_scheme_session(
+    if scheme_only:
+        return start_scheme_session(
+            smt_content=smt_content,
+            goal_name=goal_name,
+            work_dir=work_dir,
+            mode=induction_scheme_mode(),
+            depth=depth,
+            nest_budget=nest_budget,
+            max_depth=max_depth,
+            current_goal=current_goal,
+            prove_fn=prove_fn,
+            profiles=profiles,
+        )
+
+    cached = _cached_attempt_for_goal(failed_data, goal_name)
+    if cached is None:
+        if not should_run_induction_scheme(
+            failed_data, scheme_only=False, depth=depth,
+        ):
+            return None
+        return start_scheme_session(
+            smt_content=smt_content,
+            goal_name=goal_name,
+            work_dir=work_dir,
+            mode=induction_scheme_mode(),
+            depth=depth,
+            nest_budget=nest_budget,
+            max_depth=max_depth,
+            current_goal=current_goal,
+            prove_fn=prove_fn,
+            profiles=profiles,
+        )
+
+    # Cached scheme already exists for this goal_name.
+    if depth > 0:
+        return None
+    if not open_obligation_ids_for_reprove(cached):
+        return None
+    data = failed_data if isinstance(failed_data, dict) else {}
+    inc_runs = int((data.get("scheme_incremental_runs") or {}).get(goal_name, 0))
+    if inc_runs >= MAX_INCREMENTAL_REPROVES:
+        return None
+    last_llm = int((data.get("scheme_last_llm_lib_count") or {}).get(goal_name, 0))
+    cur_llm = _count_llm_lemmas(base_path)
+    if cur_llm <= last_llm:
+        return None
+    return start_incremental_scheme_session(
+        cached_attempt=cached,
         smt_content=smt_content,
         goal_name=goal_name,
         work_dir=work_dir,
-        mode=induction_scheme_mode(),
-        depth=depth,
-        nest_budget=nest_budget,
-        max_depth=max_depth,
-        current_goal=current_goal,
         prove_fn=prove_fn,
         profiles=profiles,
     )
@@ -117,6 +199,20 @@ def barrier_and_finalize(
         harvest_scheme_refuted_to_invalid(
             rr.attempt, base_path, goal_name=rr.attempt.goal_name,
         )
+    if rr is not None and rr.attempt is not None and rr.attempt.goal_name:
+        gname = rr.attempt.goal_name
+        llm_cnt = _count_llm_lemmas(base_path)
+        llm_counts = data.get("scheme_last_llm_lib_count")
+        if not isinstance(llm_counts, dict):
+            llm_counts = {}
+        llm_counts[gname] = llm_cnt
+        data["scheme_last_llm_lib_count"] = llm_counts
+        if rr.incremental:
+            runs = data.get("scheme_incremental_runs")
+            if not isinstance(runs, dict):
+                runs = {}
+            runs[gname] = int(runs.get(gname, 0)) + 1
+            data["scheme_incremental_runs"] = runs
     save_failed(data)
     return rr
 
@@ -291,6 +387,10 @@ def try_frontier_backup_at_node_end(
 ) -> bool:
     if not induction_scheme_enabled():
         return False
+    from exp_flags import induction_scheme_frontier_backup_enabled
+
+    if not induction_scheme_frontier_backup_enabled():
+        return False
     data = load_failed()
     att = latest_scheme_attempt(data, goal_name=goal_name)
     if att is None or att.closed:
@@ -313,6 +413,68 @@ def try_frontier_backup_at_node_end(
         set_outcome(kind="scheme", reason="frontier", source="induction_scheme")
         logging.info("InductionScheme frontier backup closed %s", goal_name)
         return True
+    return False
+
+
+def try_incremental_scheme_close_at_node_end(
+    *,
+    load_failed,
+    save_failed,
+    smt_content: str,
+    goal_name: str,
+    work_dir: Path,
+    set_outcome,
+    base_path: Optional[str] = None,
+    depth: int = 0,
+    prove_fn: Optional[ProveFn] = None,
+    profiles: Optional[Sequence[str]] = None,
+) -> bool:
+    """Final root-level Phase-2 check right before root_finish_prove.
+
+    Only fires at ``depth == 0`` when the final attempt added new LLM lemmas to
+    ``Lib`` and the cached structural scheme still has open obligations.
+    """
+    if depth != 0 or not induction_scheme_enabled():
+        return False
+    data = load_failed()
+    cached = _cached_attempt_for_goal(data, goal_name)
+    if cached is None or not open_obligation_ids_for_reprove(
+        cached, structural_only=True
+    ):
+        return False
+    last_llm = int((data.get("scheme_last_llm_lib_count") or {}).get(goal_name, 0))
+    cur_llm = _count_llm_lemmas(base_path)
+    if cur_llm <= last_llm:
+        return False
+
+    rr = run_incremental_scheme_reprove(
+        cached_attempt=cached,
+        smt_content=smt_content,
+        goal_name=goal_name,
+        work_dir=work_dir,
+        prove_fn=prove_fn,
+        profiles=profiles,
+        structural_only=True,
+    )
+    data = save_scheme_attempt(data, rr.attempt)
+    llm_counts = data.get("scheme_last_llm_lib_count")
+    if not isinstance(llm_counts, dict):
+        llm_counts = {}
+    llm_counts[goal_name] = cur_llm
+    data["scheme_last_llm_lib_count"] = llm_counts
+    if rr.close_parent:
+        rr.attempt.closed = True
+        rr.attempt.close_reason = "incremental_reprove"
+        data = save_scheme_attempt(data, rr.attempt)
+        save_failed(data)
+        set_outcome(
+            kind="scheme", reason="incremental_reprove", source="induction_scheme"
+        )
+        logging.info(
+            "InductionScheme final incremental re-prove closed %s", goal_name
+        )
+        return True
+    save_failed(data)
     return False
 
 

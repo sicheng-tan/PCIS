@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from smt_patterns import equality_lhs, forall_matrix, peel_implication, sexpr_head_args
@@ -18,6 +19,14 @@ _LOGIC = frozenset({
     "forall", "exists", "let", "!", "_", "match", "as", "par",
     "+", "-", "*", "div", "mod", "<", ">", "<=", ">=",
 })
+
+_NON_ACC_OPS = frozenset({
+    "=", "not", "and", "or", "=>", "implies", "ite", "true", "false",
+    "forall", "exists", "let", "!", "_", "match", "as", "par",
+    "<", ">", "<=", ">=",
+})
+
+_TOKEN_RE = re.compile(r"[^\s()]+")
 
 
 def enrich_profile(profile: ProblemProfile) -> ProblemProfile:
@@ -155,12 +164,19 @@ def _analyze_recursion(
                 detail = "LHS constructor pattern with self-call in defining equations"
             if used:
                 detail += f"; constructors={', '.join(used)}"
+            rec_pos, is_simul, acc_pos, acc_ops = _analyze_structural_arg_roles(
+                profile, fun, constructors, selectors,
+            )
             facts.append(RecursionFact(
                 function=fun,
                 kind="structural_recursion",
                 source_formula_ids=fids,
                 evidence_level="structural",
                 detail=detail,
+                rec_arg_positions=rec_pos,
+                simultaneous_recursion=is_simul,
+                accumulator_positions=acc_pos,
+                accumulator_ops=acc_ops,
             ))
             if len(used) >= 2:
                 facts.append(RecursionFact(
@@ -791,3 +807,152 @@ def _vars_peeled_in_self_calls(
 
     walk(expr)
     return peeled
+
+
+def _extract_expr_tokens(expr: str) -> Set[str]:
+    return set(_TOKEN_RE.findall(expr or ""))
+
+
+def _pattern_vars(pattern: str, constructors: Set[str]) -> Set[str]:
+    """Leaf identifiers inside a constructor pattern (excluding constructors/logic)."""
+    out: Set[str] = set()
+
+    def walk(text: str) -> None:
+        t = (text or "").strip()
+        if not t:
+            return
+        if not t.startswith("("):
+            if (
+                t not in constructors
+                and t not in _LOGIC
+                and not t.isdigit()
+            ):
+                out.add(t)
+            return
+        _h, args = sexpr_head_args(t)
+        for a in args:
+            walk(a)
+
+    walk(pattern)
+    return out
+
+
+def _analyze_structural_arg_roles(
+    profile: ProblemProfile,
+    fun: str,
+    constructors: Set[str],
+    selectors: Set[str],
+) -> Tuple[List[int], bool, List[int], List[str]]:
+    """Purely syntactic structural argument role analysis (α-renaming invariant).
+
+    Returns ``(rec_arg_positions, simultaneous_recursion, accumulator_positions,
+    accumulator_ops)`` for a ``structural_recursion`` function ``fun``:
+    - ``rec_arg_positions``: 0-based argument indices that strictly decrease via
+      a constructor subterm or selector peel ``(sel v)`` in recursive self-calls.
+    - ``simultaneous_recursion``: True if a single self-call strictly decreases
+      at least two distinct argument positions at once.
+    - ``accumulator_positions`` / ``accumulator_ops``: non-decreasing LHS
+      variable positions passed as a compound transformation mentioning that
+      variable in a recursive self-call, along with the top-level update ops.
+    """
+    rec_positions: Set[int] = set()
+    simultaneous = False
+    acc_positions: Set[int] = set()
+    acc_ops_by_pos: Dict[int, Set[str]] = {}
+
+    for rec in profile.formulas:
+        if rec.role == "goal":
+            continue
+        if rec.role_source in ("lemma_library", "attempt_feedback"):
+            continue
+        if fun not in rec.symbols:
+            continue
+        raw = _expand_lets(rec.raw)
+        body = peel_implication(forall_matrix(raw))
+        if not body or not body.startswith("("):
+            continue
+        eq_head, eq_args = sexpr_head_args(body)
+        if eq_head != "=" or len(eq_args) < 2:
+            continue
+        lhs = eq_args[0].strip()
+        rhs = eq_args[1].strip()
+        if not lhs.startswith("("):
+            continue
+        head, lhs_args = sexpr_head_args(lhs)
+        if head != fun or not lhs_args:
+            continue
+        arity = len(lhs_args)
+
+        ctor_subvars: Dict[int, Set[str]] = {}
+        lhs_vars: Dict[int, str] = {}
+        for i, a in enumerate(lhs_args):
+            a_s = (a or "").strip()
+            if _is_ctor_pattern(a_s, constructors):
+                subv = _pattern_vars(a_s, constructors)
+                if subv:
+                    ctor_subvars[i] = subv
+            elif (
+                a_s
+                and not a_s.startswith("(")
+                and a_s not in constructors
+                and a_s not in _LOGIC
+            ):
+                lhs_vars[i] = a_s
+
+        def _is_selector_peel(term: str, var_name: str) -> bool:
+            t = (term or "").strip()
+            if not t.startswith("(") or not selectors:
+                return False
+            h, aa = sexpr_head_args(t)
+            return bool(h and h in selectors and len(aa) == 1 and aa[0].strip() == var_name)
+
+        def walk(text: str) -> None:
+            nonlocal simultaneous
+            t = (text or "").strip()
+            if not t.startswith("("):
+                return
+            h, call_args = sexpr_head_args(t)
+            if h == fun and len(call_args) == arity:
+                dec_here: Set[int] = set()
+                for i, c_arg in enumerate(call_args):
+                    c_s = (c_arg or "").strip()
+                    if i in ctor_subvars and c_s in ctor_subvars[i]:
+                        dec_here.add(i)
+                    elif i in lhs_vars and _is_selector_peel(c_s, lhs_vars[i]):
+                        dec_here.add(i)
+                if dec_here:
+                    rec_positions.update(dec_here)
+                    if len(dec_here) >= 2:
+                        simultaneous = True
+                    for j, v_j in lhs_vars.items():
+                        if j in dec_here:
+                            continue
+                        arg_j = (call_args[j] or "").strip()
+                        if arg_j == v_j or not arg_j.startswith("("):
+                            continue
+                        if v_j not in _extract_expr_tokens(arg_j):
+                            continue
+                        op, _ = sexpr_head_args(arg_j)
+                        if not op:
+                            continue
+                        if op == "ite":
+                            acc_positions.add(j)
+                        elif op not in _NON_ACC_OPS:
+                            acc_positions.add(j)
+                            acc_ops_by_pos.setdefault(j, set()).add(op)
+            for a in call_args:
+                walk(a)
+
+        walk(rhs)
+
+    # Never label a genuine structural recursion position as an accumulator.
+    acc_positions -= rec_positions
+    acc_ops: Set[str] = set()
+    for pos in acc_positions:
+        acc_ops.update(acc_ops_by_pos.get(pos) or ())
+    return (
+        sorted(rec_positions),
+        simultaneous,
+        sorted(acc_positions),
+        sorted(acc_ops),
+    )

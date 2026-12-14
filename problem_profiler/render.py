@@ -93,8 +93,32 @@ def format_profile_prompt_block(gated: GatedProfileFacts) -> str:
                 ev += ", case_split"
             elif fact.evidence_level and fact.evidence_level != "structural":
                 ev = f"evidence={fact.evidence_level}"
+            notes: List[str] = []
+            if fact.kind == "structural_recursion":
+                rec_pos = list(fact.rec_arg_positions or [])
+                if len(rec_pos) >= 2:
+                    pos_str = ", ".join(str(i) for i in rec_pos)
+                    if fact.simultaneous_recursion:
+                        notes.append(f"simultaneous recursion on args {pos_str}")
+                    else:
+                        notes.append(f"multi-arg recursion on args {pos_str}")
+                acc_pos = list(fact.accumulator_positions or [])
+                if acc_pos:
+                    pos_str = ", ".join(str(i) for i in acc_pos)
+                    ops = list(fact.accumulator_ops or [])
+                    label = "arg" if len(acc_pos) == 1 else "args"
+                    if ops:
+                        ops_str = ", ".join(_qid(op) for op in ops[:4])
+                        notes.append(
+                            f"state/accumulator {label} {pos_str} updated via {ops_str}"
+                        )
+                    else:
+                        notes.append(
+                            f"state/accumulator {label} {pos_str} updated across recursion"
+                        )
+            meta = ev if not notes else f"{ev}; {'; '.join(notes)}"
             lines.append(
-                f"    - {_qid_fun(fact.function)}: {fact.kind} ({ev})"
+                f"    - {_qid_fun(fact.function)}: {fact.kind} ({meta})"
             )
     if gated.observers:
         lines.append(

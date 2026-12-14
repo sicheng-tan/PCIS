@@ -44,6 +44,9 @@ NEST = 1
 # Cap short-prove obligations per scheme axis (priority order; rest → frontier).
 SCHEME_PROVE_MAX_OBLS = 8
 
+# Max Phase-2 incremental re-proves per root node when Lib gains LLM lemmas.
+MAX_INCREMENTAL_REPROVES = 3
+
 # Child nodes never call an LLM in the lightweight plan.
 CHILD_LLM = False
 

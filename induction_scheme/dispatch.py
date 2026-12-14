@@ -480,6 +480,150 @@ def start_scheme_session(
     return session
 
 
+def open_obligation_ids_for_reprove(
+    attempt: Optional[SchemeAttempt],
+    *,
+    structural_only: bool = False,
+) -> List[str]:
+    """Return strictly open, non-refuted obligation IDs eligible for incremental re-prove."""
+    if (
+        attempt is None
+        or attempt.skipped
+        or attempt.closed
+        or not attempt.validated
+        or attempt.validate_errors
+        or attempt.gate_blocks_scheme()
+    ):
+        return []
+    struct_ids: List[str] = []
+    meas_ids: List[str] = []
+    for o in attempt.obligations:
+        if o.status in ("proved", "invalid"):
+            continue
+        if o.ctor in ("wf", "nonneg") or not (o.formula or "").strip():
+            continue
+        if o.kind in ("base", "step") and not str(o.obl_id or "").startswith("struct_"):
+            struct_ids.append(o.obl_id)
+        elif not structural_only and o.kind == "measure":
+            meas_ids.append(o.obl_id)
+    # Prioritize structural obligations (which can directly close G), capped at 4 total.
+    return (struct_ids + meas_ids)[:4]
+
+
+def run_incremental_scheme_reprove(
+    *,
+    cached_attempt: SchemeAttempt,
+    smt_content: str,
+    goal_name: str,
+    work_dir: Path,
+    prove_fn: Optional[ProveFn] = None,
+    profiles: Optional[Sequence[str]] = None,
+    structural_only: bool = False,
+) -> SchemeRoundResult:
+    """Phase 2: incrementally re-prove ONLY remaining open obligations of a cached attempt.
+
+    Zero re-parsing, zero re-profiling, zero candidate regeneration, zero
+    struct_alt, and skips goal_gate when already proved.
+    """
+    att = SchemeAttempt.from_dict(cached_attempt.to_dict())
+    open_ids = open_obligation_ids_for_reprove(att, structural_only=structural_only)
+    if not open_ids:
+        return SchemeRoundResult(
+            attempt=att, close_parent=False, nest_children=[], incremental=True,
+        )
+
+    work_dir = Path(work_dir)
+    sub_dir = work_dir / "cand_incremental"
+    prove_profiles: Sequence[str] = (
+        list(profiles) if profiles is not None else list(PROVE_PROFILES)
+    )
+
+    # Re-check goal gate ONLY if it previously timed out on a structural axis.
+    if att.goal_gate_status == "timeout" and any(
+        o.kind in ("base", "step") and not str(o.obl_id or "").startswith("struct_")
+        for o in att.obligations
+    ):
+        prove_goal_gate(
+            att,
+            smt_content=smt_content,
+            work_dir=sub_dir,
+            goal_name=goal_name,
+            prove_fn=prove_fn,
+            timeout_s=GOAL_GATE_TIMEOUT_S,
+            profiles=prove_profiles,
+            enabled=True,
+        )
+        if att.gate_blocks_scheme():
+            return SchemeRoundResult(
+                attempt=att, close_parent=False, nest_children=[], incremental=True,
+            )
+
+    before_proved = sum(1 for o in att.obligations if o.status == "proved")
+    prove_obligations(
+        att,
+        smt_content=smt_content,
+        work_dir=sub_dir,
+        goal_name=goal_name,
+        prove_fn=prove_fn,
+        timeout_s=PROVE_TIMEOUT_S,
+        profiles=prove_profiles,
+        only=open_ids,
+    )
+    after_proved = sum(1 for o in att.obligations if o.status == "proved")
+    newly_proved = max(0, after_proved - before_proved)
+
+    close_parent = (
+        att.validated
+        and not att.validate_errors
+        and not att.skipped
+        and not att.gate_blocks_scheme()
+        and att.goal_gate_ok()
+        and (
+            att.structural_all_proved()
+            or (not att.bridge_primary and att.all_proved())
+        )
+    )
+    log_exp(
+        "scheme_incremental_reprove",
+        goal=goal_name,
+        n_open=len(open_ids),
+        n_newly_proved=newly_proved,
+        n_proved=after_proved,
+        closed=int(close_parent),
+    )
+    return SchemeRoundResult(
+        attempt=att,
+        close_parent=close_parent,
+        nest_children=[],
+        incremental=True,
+    )
+
+
+def start_incremental_scheme_session(
+    *,
+    cached_attempt: SchemeAttempt,
+    smt_content: str,
+    goal_name: str,
+    work_dir: Path,
+    prove_fn: Optional[ProveFn] = None,
+    profiles: Optional[Sequence[str]] = None,
+) -> SchemeSession:
+    session = SchemeSession()
+
+    def _run() -> SchemeRoundResult:
+        return run_incremental_scheme_reprove(
+            cached_attempt=cached_attempt,
+            smt_content=smt_content,
+            goal_name=goal_name,
+            work_dir=work_dir,
+            prove_fn=prove_fn,
+            profiles=profiles,
+        )
+
+    session.start(_run)
+    return session
+
+
 def finalize_after_attempt(
     round_result: Optional[SchemeRoundResult],
     *,
@@ -503,19 +647,20 @@ def finalize_after_attempt(
     if (
         round_result.close_parent
         and attempt.validated
-        and attempt.all_proved()
+        and (attempt.all_proved() or attempt.structural_all_proved())
         and attempt.goal_gate_ok()
         and not attempt.gate_blocks_scheme()
         and not attempt.skipped
         and not attempt.validate_errors
     ):
+        reason = "incremental_reprove" if round_result.incremental else "short_prove"
         failed_data[SCHEME_PENDING_KEY] = {
-            "reason": "short_prove",
+            "reason": reason,
             "goal": attempt.goal_name,
             "goal_gate": attempt.goal_gate_status,
         }
         attempt.closed = True
-        attempt.close_reason = "short_prove"
+        attempt.close_reason = reason
         failed_data = save_scheme_attempt(failed_data, attempt)
     elif round_result.nest_children and not attempt.gate_blocks_scheme():
         # Keep nest enabled for the child; further hops are gated by shared
