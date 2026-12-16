@@ -225,8 +225,8 @@ def scheme_prompt_suffix(
     if not induction_scheme_enabled():
         return ""
     try:
-        from exp_flags import induction_scheme_prompt_enabled
-        if not induction_scheme_prompt_enabled():
+        from exp_flags import should_inject_scheme_prompt
+        if not should_inject_scheme_prompt(failed_data):
             return ""
     except Exception:
         pass
@@ -239,19 +239,27 @@ def library_for_prompt(
     *,
     goal_name: Optional[str] = None,
 ) -> List[Any]:
-    """Library rows for the LLM prompt (hide current-node scheme duplicates)."""
+    """Library rows for the LLM prompt (hide low-signal pins & shown scheme dups)."""
     if not induction_scheme_enabled():
         return list(library or [])
+    exclude_current = True
     try:
-        from exp_flags import induction_scheme_prompt_enabled
+        from exp_flags import (
+            induction_scheme_prompt_enabled,
+            should_inject_scheme_prompt,
+        )
         if not induction_scheme_prompt_enabled():
             return list(library or [])
+        exclude_current = should_inject_scheme_prompt(failed_data)
     except Exception:
         pass
     from .ledger import filter_library_excluding_current_scheme
 
     return filter_library_excluding_current_scheme(
-        library, failed_data, goal_name=goal_name,
+        library,
+        failed_data,
+        goal_name=goal_name,
+        exclude_current_scheme=exclude_current,
     )
 
 

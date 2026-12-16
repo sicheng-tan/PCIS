@@ -138,6 +138,40 @@ def induction_scheme_prompt_enabled() -> bool:
     return _flag_enabled("INDUCTION_SCHEME_PROMPT", default="on")
 
 
+def induction_scheme_prompt_trigger() -> str:
+    """When to inject the INDUCTION SCHEME block into LLM prompts.
+
+    ``after_useless`` (default): inject only after a ``useless`` attempt
+    (decouples silent solver-side scheme execution from prompt anchoring).
+    ``after_failed``: inject after any failed attempt.
+    ``always``: inject whenever a cached attempt has proved facts.
+    """
+    raw = (os.getenv("INDUCTION_SCHEME_PROMPT_TRIGGER") or "after_useless").strip().lower()
+    if raw in ("always", "on"):
+        return "always"
+    if raw in ("after_failed", "after_fail", "failed", "after_attempt"):
+        return "after_failed"
+    return "after_useless"
+
+
+def should_inject_scheme_prompt(failed_data: Optional[dict] = None) -> bool:
+    """Whether this lemma-generation prompt should include the INDUCTION SCHEME block."""
+    if not induction_scheme_enabled() or not induction_scheme_prompt_enabled():
+        return False
+    trigger = induction_scheme_prompt_trigger()
+    if trigger == "always":
+        return True
+    data = failed_data if isinstance(failed_data, dict) else {}
+    attempts = data.get("exp_attempts") or []
+    if not isinstance(attempts, list) or not attempts:
+        return False
+    last = attempts[-1] if isinstance(attempts[-1], dict) else {}
+    last_kind = str(last.get("kind") or "")
+    if trigger == "after_failed":
+        return last_kind in _FAILED_ATTEMPT_KINDS
+    return last_kind == "useless"
+
+
 def induction_scheme_nest_policy() -> str:
     """Scheme→child nest policy: ``cross_sort`` | ``on`` | ``off``."""
     raw = (os.getenv("INDUCTION_SCHEME_NEST") or "cross_sort").strip().lower()

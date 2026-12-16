@@ -491,6 +491,44 @@ def test_scheme_prompt_includes_measure_prelude_smt() -> None:
     assert "(declare-fun __scheme_nat_to_int (Nat) Int)" in block
     assert formula in block
 
+    # Zero proved measure bridges (only structural base proved) → must NOT leak
+    # __scheme_* measure_prelude or observer Hint into the prompt.
+    att_zero_meas = SchemeAttempt(
+        goal_name="nat_len",
+        induct_var="xs",
+        induct_sort="Lst",
+        measure_fun="len",
+        measure_prelude=prelude,
+        bridge_primary=True,
+        validated=True,
+        obligations=[
+            SchemeObligation(
+                obl_id="base_nil",
+                kind="base",
+                ctor="nil",
+                formula="(= (len nil) zero)",
+                induct_var="xs",
+                induct_sort="Lst",
+                status="proved",
+            ),
+            SchemeObligation(
+                obl_id="mu_hom",
+                kind="measure",
+                ctor="mu_hom_base",
+                formula=formula,
+                induct_var="xs",
+                induct_sort="Lst",
+                status="failed",
+            ),
+        ],
+    )
+    data0 = save_scheme_attempt({}, att_zero_meas)
+    block0 = format_scheme_prompt_block(data0, goal_name="nat_len")
+    assert "Proved structural cases" in block0
+    assert "Scheme measure prelude" not in block0
+    assert "__scheme_nat_to_int" not in block0
+    assert "Hint: When a goal compares an observer" not in block0
+
 
 def test_scheme_prompt_flag_off_suppresses_block() -> None:
     from induction_scheme.mate_glue import scheme_prompt_suffix
@@ -500,11 +538,23 @@ def test_scheme_prompt_flag_off_suppresses_block() -> None:
     for o in att.obligations:
         if o.kind == "base":
             o.status = "proved"
-    failed = save_scheme_attempt({}, att)
+    failed_empty = save_scheme_attempt({}, att)
+    failed_tree = save_scheme_attempt({"exp_attempts": [{"kind": "obligation_tree"}]}, att)
+    failed_useless = save_scheme_attempt({"exp_attempts": [{"kind": "useless"}]}, att)
     with patch.dict(os.environ, {"INDUCTION_SCHEME": "on", "INDUCTION_SCHEME_PROMPT": "on"}):
-        assert "INDUCTION SCHEME" in scheme_prompt_suffix(failed)
+        os.environ.pop("INDUCTION_SCHEME_PROMPT_TRIGGER", None)
+        # Default after_useless: silent on Attempt 1 and after obligation_tree; shown after useless.
+        assert scheme_prompt_suffix(failed_empty) == ""
+        assert scheme_prompt_suffix(failed_tree) == ""
+        assert "INDUCTION SCHEME" in scheme_prompt_suffix(failed_useless)
+    with patch.dict(os.environ, {
+        "INDUCTION_SCHEME": "on",
+        "INDUCTION_SCHEME_PROMPT": "on",
+        "INDUCTION_SCHEME_PROMPT_TRIGGER": "always",
+    }):
+        assert "INDUCTION SCHEME" in scheme_prompt_suffix(failed_empty)
     with patch.dict(os.environ, {"INDUCTION_SCHEME": "on", "INDUCTION_SCHEME_PROMPT": "off"}):
-        assert scheme_prompt_suffix(failed) == ""
+        assert scheme_prompt_suffix(failed_useless) == ""
 
 
 def test_dispatch_close_after_attempt_not_midway() -> None:
@@ -1095,7 +1145,8 @@ def test_library_prompt_filters_current_scheme_only() -> None:
     for o in att.obligations:
         if o.ctor != "nonneg":
             o.status = "proved"
-    data = save_scheme_attempt({}, att)
+    data_useless = save_scheme_attempt({"exp_attempts": [{"kind": "useless"}]}, att)
+    data_tree = save_scheme_attempt({"exp_attempts": [{"kind": "obligation_tree"}]}, att)
     scheme_forms = [
         normalize_lemma_formula(o.formula)
         for o in att.obligations
@@ -1115,10 +1166,17 @@ def test_library_prompt_filters_current_scheme_only() -> None:
         "origin": "scheme:other_goal:m1",
     }
     with patch.dict(os.environ, {"INDUCTION_SCHEME": "on", "INDUCTION_SCHEME_PROMPT": "on"}):
-        filtered = library_for_prompt(library, data, goal_name="len_app")
-    ids = {item["id"] for item in filtered}
-    assert "lib_1" not in ids
-    assert "lib_2" in ids
+        os.environ.pop("INDUCTION_SCHEME_PROMPT_TRIGGER", None)
+        # After useless: scheme block is shown → lib_1 hidden as duplicate, lib_2 kept.
+        filtered = library_for_prompt(library, data_useless, goal_name="len_app")
+        ids = {item["id"] for item in filtered}
+        assert "lib_1" not in ids
+        assert "lib_2" in ids
+        # After obligation_tree: scheme block is suppressed → substantive lib_1 stays visible in Library!
+        filtered_tree = library_for_prompt(library, data_tree, goal_name="len_app")
+        ids_tree = {item["id"] for item in filtered_tree}
+        assert "lib_1" in ids_tree
+        assert "lib_2" in ids_tree
     # nonneg not in scheme prompt block → if only in library, would stay;
     # filtering is by scheme prompt formulas only.
 

@@ -238,15 +238,18 @@ def filter_library_excluding_current_scheme(
     failed_data: Optional[dict],
     *,
     goal_name: Optional[str] = None,
+    exclude_current_scheme: bool = True,
 ) -> List[Any]:
     """Drop library rows that duplicate the current node's scheme prompt block
     or are low-signal historical scheme base/nonneg pins.
 
-    Substantive ancestor ``scheme:…`` measure pins stay. SMT injection is
-    unchanged (full library).
+    When ``exclude_current_scheme`` is False (e.g. the INDUCTION SCHEME prompt
+    block is suppressed on this attempt), substantive proved measure bridges
+    remain visible in ``Library`` while low-signal base/nonneg rows stay hidden.
+    SMT injection is unchanged (full library).
     """
     items = [item for item in (library or []) if not _is_low_signal_scheme_pin(item)]
-    if not items:
+    if not items or not exclude_current_scheme:
         return items
     formulas = scheme_prompt_formulas(failed_data, goal_name=goal_name)
     if not formulas:
@@ -309,7 +312,17 @@ def format_scheme_prompt_block(
         f"  - " + " ".join(header_bits),
     ]
     prelude = (att.measure_prelude or "").strip()
-    if prelude:
+    show_prelude = False
+    if prelude and meas_proved:
+        try:
+            from proof_context_reuse.obligation_tree import scheme_helpers_in_text
+
+            show_prelude = any(
+                scheme_helpers_in_text(o.formula or "") for o in meas_proved
+            )
+        except Exception:
+            show_prelude = any("__scheme_" in (o.formula or "") for o in meas_proved)
+    if show_prelude:
         lines.append("  Scheme measure prelude (definition in SMT axioms):")
         for pl in prelude.splitlines():
             lines.append(f"  {pl}" if pl.strip() else "  ")
@@ -350,8 +363,8 @@ def format_scheme_prompt_block(
         lines.append("  Proved other measure lemmas:")
         for o in other[:4]:
             lines.append(f"  - [{o.ctor}] {o.formula}")
-    # Strategy hint when measure facts exist but observer/idempotent lemmas are for the LLM.
-    if att.measure_fun or att.bridge_primary:
+    # Strategy hint only when substantive measure facts were actually proved.
+    if meas_proved:
         lines.append(
             "  Hint: When a goal compares an observer across a transformation, "
             "consider a preservation lemma of the form `(= (O (F x)) (O x))`. "
