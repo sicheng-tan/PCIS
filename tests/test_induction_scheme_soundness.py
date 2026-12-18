@@ -226,7 +226,6 @@ def test_validated_mock_prove_can_pending_close_usefulness_blocks() -> None:
                 work_dir=Path(tmp),
                 prove_fn=always_unsat,
                 do_prove=True,
-                nest_budget=0,
                 max_depth=3,
             )
     assert rr.attempt.validated
@@ -270,7 +269,6 @@ def test_goal_gate_timeout_allows_prove_but_not_close() -> None:
                 work_dir=Path(tmp),
                 prove_fn=prove_fn,
                 do_prove=True,
-                nest_budget=0,
                 max_depth=3,
             )
     assert rr.attempt.goal_gate_status == "timeout"
@@ -288,7 +286,7 @@ def test_goal_gate_timeout_allows_prove_but_not_close() -> None:
 
 
 def test_goal_gate_failed_blocks_scheme() -> None:
-    """Gate sat/failed → no obligation prove, no nest, no prompt."""
+    """Gate sat/failed → no obligation prove, no prompt."""
     from induction_scheme.ledger import format_scheme_prompt_block, save_scheme_attempt
     import tempfile
     from pathlib import Path
@@ -309,63 +307,15 @@ def test_goal_gate_failed_blocks_scheme() -> None:
                 work_dir=Path(tmp),
                 prove_fn=prove_fn,
                 do_prove=True,
-                nest_budget=1,
                 max_depth=3,
             )
     assert rr.attempt.goal_gate_status == "failed"
     assert rr.attempt.gate_blocks_scheme()
     assert rr.close_parent is False
-    assert rr.nest_children == []
     data = finalize_after_attempt(rr, failed_data={}, usefulness_succeeded=False)
     assert "scheme_pending_close" not in data
     data = save_scheme_attempt(data, rr.attempt)
     assert format_scheme_prompt_block(data) == ""
-
-
-def test_scheme_only_gate_fail_returns_open() -> None:
-    """scheme-only child with hard-failed gate → open, not proved."""
-    from induction_scheme.mate_glue import run_scheme_only_node
-    import tempfile
-    from pathlib import Path
-
-    smt = _read("autoproof", "standard", "bin_plus_assoc", "template.smt2")
-    outcomes = []
-
-    def prove_fn(path, timeout, profiles):
-        name = Path(path).name
-        if "goal_gate" in name:
-            return MagicMock(proved=False, status="sat", elapsed=0.1)
-        return MagicMock(proved=False, status="timeout", elapsed=1.0)
-
-    store = {}
-
-    def load_failed():
-        return dict(store)
-
-    def save_failed(d):
-        store.clear()
-        store.update(d)
-
-    with patch.dict(os.environ, {"INDUCTION_SCHEME_GOAL_GATE": "on", "INDUCTION_SCHEME": "on"}):
-        with tempfile.TemporaryDirectory() as tmp:
-            ok = run_scheme_only_node(
-                smt_content=smt,
-                goal_name="bin_sch",
-                work_dir=Path(tmp),
-                depth=1,
-                max_depth=3,
-                nest_budget=0,
-                skip_initial=True,
-                current_goal=None,
-                load_failed=load_failed,
-                save_failed=save_failed,
-                set_outcome=lambda **kw: outcomes.append(kw),
-                child_prove_fn=lambda *a, **k: False,
-                prove_fn=prove_fn,
-            )
-    assert ok is False
-    assert outcomes and outcomes[-1].get("kind") == "open"
-    assert "scheme_goal_gate_" in str(outcomes[-1].get("reason") or "")
 
 
 def test_goal_gate_off_allows_close_without_g() -> None:
@@ -385,7 +335,6 @@ def test_goal_gate_off_allows_close_without_g() -> None:
                 work_dir=Path(tmp),
                 prove_fn=prove_fn,
                 do_prove=True,
-                nest_budget=0,
                 max_depth=3,
             )
     assert rr.attempt.goal_gate_status == "off"

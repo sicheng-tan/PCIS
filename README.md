@@ -53,14 +53,14 @@ Prompt templates under `prompts_ours/`, `prompts_ours_compact/`, `prompts_naive/
 | Ancestor path filter + prompt | `ANCESTOR_CYCLE_FILTER`, `ANCESTOR_PROMPT`, `proof_context_reuse/ancestor_stack.py` |
 | Static lemma gates | `LEMMA_DEFINED_SYMBOLS`, `LEMMA_FILTER_DROP`, `LEMMA_WELLFORMED_CHECK`, `proof_context_reuse/lemma_gates.py` |
 
-### GSE — guided scheme / structure
+### GSE — goal-structure elaboration
 
 | Piece | Flags / code |
 |-------|----------------|
 | Problem profiler | `PROBLEM_PROFILER`, `PROBLEM_PROFILER_MIN_ATTEMPT`, `PROBLEM_PROFILER_TRIGGER` → `problem_profiler/` |
-| Induction scheme | `INDUCTION_SCHEME`, `MODE=both`, `TRIGGER=after_useless`, `NEST=cross_sort`, … → `induction_scheme/` |
+| Induction scheme | `INDUCTION_SCHEME`, `MODE=both`, `TRIGGER=root_always`, `PROMPT_TRIGGER=after_useless`, `GOAL_GATE=on` → `induction_scheme/` |
 
-Paper GSE gating: inject / run **after a useless attempt**, with profiler **min attempt = 2**.
+Paper GSE gating: Phase-1 root scheme runs once overlapped with attempt 1 (`TRIGGER=root_always`, child `after_useless`) with Phase-2 incremental re-proving when `Lib` grows; prompt injection stays gated (`PROMPT_TRIGGER=after_useless`, profiler `min attempt = 2`).
 
 ---
 
@@ -202,9 +202,9 @@ PCIS/
 ## Models
 
 Any OpenAI-compatible endpoint works via `OPENAI_API_BASE` + `OPENAI_MODEL`.  
-`MODEL_TYPE` selects provider-specific wiring in `env_config.py` (e.g. `deepseek-v4-flash`, `qwen3`, `qwen`, `gemini`, `gpt-4o` / `gpt-5`).
+`MODEL_TYPE` selects provider-specific wiring in `env_config.py` (e.g. `deepseek-v4.1-flash`, `qwen3`, `qwen`, `gemini`, `gpt-4o` / `gpt-5`).
 
-Paper-style CVC runs in the ablation templates use DeepSeek-V4-Flash with thinking off; adjust keys/model as needed.
+Paper-style CVC runs in the ablation templates use **DeepSeek-V4.1-Flash** (`OPENAI_MODEL=deepseek-flash`, `MODEL_TYPE=deepseek-v4.1-flash`, thinking disabled, fixed temperature `0.9`); adjust keys/model as needed.
 
 ---
 
@@ -215,9 +215,9 @@ Detailed task logs / `result_files/` trees are **not** shipped: they can contain
 
 | File | Setting | Rows | Columns (beyond id / outcome) |
 |------|---------|------|-------------------------------|
-| `PCIS_per_problem.csv` | Full PCIS (PCR + GSE) | 686 | PCR + GSE metrics |
-| `PCR_per_problem.csv` | PCR only | 686 | PCR metrics |
-| `GSE_per_problem.csv` | GSE only | 686 | GSE metrics |
+| `PCIS_per_problem_old.csv` | Archived prior submission — Full PCIS (PCR + GSE) | 686 | PCR + GSE metrics |
+| `PCR_per_problem_old.csv` | Archived prior submission — PCR only | 686 | PCR metrics |
+| `GSE_per_problem_old.csv` | Archived prior submission — GSE only | 686 | GSE metrics |
 
 Each row is one evaluation task after excluding the 20 non-theorems (`docs/excluded_instances.md`). Suite ids match `benchmarks/preprocessed/`: `autoproof`, `dtt`, `ind-ben`, `vmcai15-dt`.
 

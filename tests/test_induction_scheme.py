@@ -22,13 +22,11 @@ from exp_flags import (
     should_run_induction_scheme,
 )
 from induction_scheme import (
-    NEST,
     generate_scheme,
     scheme_formulas_for_usefulness,
 )
 from induction_scheme.dispatch import (
     finalize_after_attempt,
-    frontier_backup_prove,
     run_scheme_round,
 )
 from induction_scheme.ledger import format_scheme_prompt_block, save_scheme_attempt
@@ -53,7 +51,7 @@ def test_flags_default_off() -> None:
         os.environ.pop("INDUCTION_SCHEME_TRIGGER", None)
         assert induction_scheme_enabled() is False
         assert induction_scheme_mode() == "structural"
-        assert induction_scheme_trigger() == "after_useless"
+        assert induction_scheme_trigger() == "root_always"
         assert should_run_induction_scheme({}) is False
 
     with patch.dict(os.environ, {
@@ -65,7 +63,6 @@ def test_flags_default_off() -> None:
         assert should_run_induction_scheme({
             "exp_attempts": [{"kind": "useless"}],
         }) is True
-        assert should_run_induction_scheme({}, scheme_only=True) is True
 
     with patch.dict(os.environ, {
         "INDUCTION_SCHEME": "on",
@@ -284,7 +281,6 @@ def test_two_phase_incremental_scheme_reprove() -> None:
                 "INDUCTION_SCHEME_MODE": "structural",
                 "INDUCTION_SCHEME_TRIGGER": "after_useless",
                 "INDUCTION_SCHEME_GOAL_GATE": "on",
-                "INDUCTION_SCHEME_NEST": "off",
                 "LEMMA_LIBRARY": "on",
             },
         ):
@@ -589,153 +585,6 @@ def test_dispatch_close_after_attempt_not_midway() -> None:
     assert data.get("scheme_pending_close", {}).get("reason") == "short_prove"
 
 
-def test_nest_vs_frontier_and_backup() -> None:
-    att = SchemeAttempt(
-        goal_name="g",
-        induct_var="xs",
-        induct_sort="Lst",
-        validated=True,
-        nest_budget=NEST,
-        obligations=[
-            SchemeObligation(
-                obl_id="base_nil", kind="base", ctor="nil",
-                formula="(= 1 1)", induct_var="xs", induct_sort="Lst",
-                validated=True, status="proved",
-            ),
-            SchemeObligation(
-                obl_id="step_cons", kind="step", ctor="cons",
-                formula="(forall ((x Nat)) false)",
-                induct_var="xs", induct_sort="Lst",
-                validated=True, status="failed",
-            ),
-        ],
-    )
-    # Nest budget 0 → frontier.
-    from induction_scheme.prove import mark_frontier
-    mark_frontier(att, ["step_cons"])
-    assert "step_cons" in att.frontier_ids
-    assert att.obligations[1].no_nest
-
-    # Backup without success child → no-op.
-    assert frontier_backup_prove(
-        att,
-        smt_content="(set-logic ALL)\n; proof goal\n(assert (not true))\n; proof goal end\n",
-        work_dir=Path(tempfile.mkdtemp()),
-        goal_name="g",
-        had_success_child=False,
-        prove_fn=lambda *a, **k: MagicMock(proved=True, status="unsat", elapsed=0.1),
-    ) is False
-    assert att.backup_ran is False
-
-    # With success child + mock unsat → close.
-    att.obligations[1].status = "frontier"
-    att.goal_gate_status = "proved"
-    closed = frontier_backup_prove(
-        att,
-        smt_content=(
-            "(set-logic ALL)\n; proof goal\n(assert (not true))\n"
-            "; proof goal end\n(check-sat)\n"
-        ),
-        work_dir=Path(tempfile.mkdtemp()),
-        goal_name="g",
-        had_success_child=True,
-        prove_fn=lambda *a, **k: MagicMock(proved=True, status="unsat", elapsed=0.1),
-    )
-    assert closed is True
-    assert att.close_reason == "frontier"
-    assert att.backup_ran is True
-
-
-def test_nest_dispatch_when_budget_allows() -> None:
-    smt = _load("list_len_app.smt2")
-
-    def _mock_prove(path, timeout, profiles):
-        # Gate must pass first; then fail obligations so nest is considered.
-        if "goal_gate" in str(path):
-            return MagicMock(proved=True, status="unsat", elapsed=0.05)
-        return MagicMock(proved=False, status="timeout", elapsed=1.0)
-
-    with patch.dict(
-        os.environ,
-        {"INDUCTION_SCHEME_GOAL_GATE": "on", "INDUCTION_SCHEME_NEST": "on"},
-    ):
-        with tempfile.TemporaryDirectory() as tmp:
-            rr = run_scheme_round(
-                smt_content=smt,
-                goal_name="list_len",
-                work_dir=Path(tmp),
-                mode="structural",
-                depth=0,
-                nest_budget=1,
-                max_depth=3,
-                prove_fn=_mock_prove,
-                do_prove=True,
-            )
-    assert rr.attempt.validated
-    assert rr.attempt.goal_gate_status == "proved"
-    assert rr.close_parent is False
-    assert rr.nest_children, "expected nest children when budget allows"
-    assert all(c.skip_initial for c in rr.nest_children)
-
-
-def test_mid_depth_can_still_nest_for_next_var() -> None:
-    """depth=1 with max_depth=3 may nest again (xs→ys→zs chain)."""
-    smt = _load("list_len_app.smt2")
-
-    def _mock_prove(path, timeout, profiles):
-        if "goal_gate" in str(path):
-            return MagicMock(proved=True, status="unsat", elapsed=0.05)
-        return MagicMock(proved=False, status="timeout", elapsed=1.0)
-
-    with patch.dict(
-        os.environ,
-        {"INDUCTION_SCHEME_GOAL_GATE": "on", "INDUCTION_SCHEME_NEST": "on"},
-    ):
-        with tempfile.TemporaryDirectory() as tmp:
-            rr = run_scheme_round(
-                smt_content=smt,
-                goal_name="list_len",
-                work_dir=Path(tmp),
-                mode="structural",
-                depth=1,
-                nest_budget=1,  # soft enable; must not be a one-hop fuse
-                max_depth=3,
-                prove_fn=_mock_prove,
-                do_prove=True,
-            )
-    assert rr.nest_children, "mid-depth node should still nest while depth remains"
-    data = finalize_after_attempt(
-        rr, failed_data={}, usefulness_succeeded=False,
-    )
-    dispatch = data.get("scheme_dispatch") or {}
-    assert dispatch.get("action") == "nest"
-    # Child keeps nest enabled; further stop is depth=2 → cannot nest to 3.
-    assert dispatch.get("nest_budget") == 1
-
-
-def test_depth_cap_marks_frontier() -> None:
-    smt = _load("list_len_app.smt2")
-
-    def _mock_prove(path, timeout, profiles):
-        if "goal_gate" in str(path):
-            return MagicMock(proved=True, status="unsat", elapsed=0.05)
-        return MagicMock(proved=False, status="timeout", elapsed=1.0)
-
-    with tempfile.TemporaryDirectory() as tmp:
-        rr = run_scheme_round(
-            smt_content=smt,
-            goal_name="list_len",
-            work_dir=Path(tmp),
-            depth=2,
-            nest_budget=1,
-            max_depth=3,  # depth+1 == max → cannot nest
-            prove_fn=_mock_prove,
-            do_prove=True,
-        )
-    assert not rr.nest_children
-    assert rr.attempt.frontier_ids
-
-
 def test_measure_len_append_emits_r1_on_append() -> None:
     """append : Lst×Lst→Lst is a μ-domain helper → R1 bases/step (no filter descent)."""
     smt = _load("measure_len_append.smt2")
@@ -809,7 +658,6 @@ def test_both_runs_all_viable_axes() -> None:
                 mode="both",
                 prove_fn=prove_fn,
                 do_prove=True,
-                nest_budget=0,
                 max_depth=3,
             )
     # Structural is ledger primary; measure obligations folded in.
@@ -837,7 +685,6 @@ def test_both_struct_hard_fail_still_runs_measure() -> None:
                 mode="both",
                 prove_fn=prove_fn,
                 do_prove=True,
-                nest_budget=0,
                 max_depth=3,
             )
     assert rr.attempt.measure_fun == "size"
@@ -1013,123 +860,6 @@ def test_heap_r1_r2_bridges_goal10_12_13() -> None:
         assert not any(c.startswith("semantic_") for c in ctors), ctors
 
 
-def test_measure_obligations_do_not_nest() -> None:
-    """Unproved measure bridges are frontier; structural may still nest."""
-    smt = _load("measure_qsort_partition.smt2")
-
-    def _mock_prove(path, timeout, profiles):
-        if "goal_gate" in str(path):
-            return MagicMock(proved=True, status="unsat", elapsed=0.05)
-        return MagicMock(proved=False, status="timeout", elapsed=1.0)
-
-    with patch.dict(
-        os.environ,
-        {"INDUCTION_SCHEME_GOAL_GATE": "on", "INDUCTION_SCHEME_NEST": "on"},
-    ):
-        with tempfile.TemporaryDirectory() as tmp:
-            rr = run_scheme_round(
-                smt_content=smt,
-                goal_name="qsort",
-                work_dir=Path(tmp),
-                mode="both",
-                depth=0,
-                nest_budget=1,
-                max_depth=3,
-                prove_fn=_mock_prove,
-                do_prove=True,
-            )
-    assert rr.nest_children, "structural base/step should nest"
-    assert all(c.kind in ("base", "step") for c in rr.nest_children)
-    meas = [o for o in rr.attempt.obligations if o.kind == "measure"]
-    assert meas, "measure axis should be folded into ledger"
-    assert all(
-        o.status in ("frontier", "proved", "invalid") or o.no_nest
-        for o in meas
-        if o.status != "proved"
-    )
-
-
-def test_cross_sort_blocks_same_sort_nest() -> None:
-    """Default cross_sort: Bin→Bin (and Lst→Lst) obligations stay frontier."""
-    from exp_flags import induction_scheme_nest_policy
-
-    with patch.dict(os.environ, {}, clear=False):
-        os.environ.pop("INDUCTION_SCHEME_NEST", None)
-        assert induction_scheme_nest_policy() == "cross_sort"
-
-    smt = _load("bin_plus_assoc.smt2")
-
-    def _mock_prove(path, timeout, profiles):
-        if "goal_gate" in str(path):
-            return MagicMock(proved=True, status="unsat", elapsed=0.05)
-        return MagicMock(proved=False, status="timeout", elapsed=1.0)
-
-    with patch.dict(
-        os.environ,
-        {"INDUCTION_SCHEME_GOAL_GATE": "on", "INDUCTION_SCHEME_NEST": "cross_sort"},
-    ):
-        with tempfile.TemporaryDirectory() as tmp:
-            rr = run_scheme_round(
-                smt_content=smt,
-                goal_name="bin_plus",
-                work_dir=Path(tmp),
-                mode="structural",
-                depth=0,
-                nest_budget=1,
-                max_depth=3,
-                prove_fn=_mock_prove,
-                do_prove=True,
-            )
-    assert rr.attempt.induct_sort == "Bin"
-    assert not rr.nest_children, "same-sort Bin nest must be blocked"
-    failed = [
-        o for o in rr.attempt.obligations
-        if o.status not in ("proved", "invalid")
-    ]
-    assert failed
-    assert all(o.status == "frontier" or o.no_nest for o in failed)
-
-
-def test_cross_sort_allows_queue_to_lst() -> None:
-    """cross_sort keeps amortize Queue→Lst structural nest."""
-    from induction_scheme.generate import peek_structural_induct_sort
-
-    smt_path = (
-        ROOT / "benchmarks" / "preprocessed" / "dtt" / "dtt-leon"
-        / "amortize-queue-goal7" / "template.smt2"
-    )
-    smt = smt_path.read_text(encoding="utf-8")
-
-    def _mock_prove(path, timeout, profiles):
-        if "goal_gate" in str(path):
-            return MagicMock(proved=True, status="unsat", elapsed=0.05)
-        return MagicMock(proved=False, status="timeout", elapsed=1.0)
-
-    with patch.dict(
-        os.environ,
-        {"INDUCTION_SCHEME_GOAL_GATE": "on", "INDUCTION_SCHEME_NEST": "cross_sort"},
-    ):
-        with tempfile.TemporaryDirectory() as tmp:
-            rr = run_scheme_round(
-                smt_content=smt,
-                goal_name="amortize-queue-goal7",
-                work_dir=Path(tmp),
-                mode="structural",
-                depth=0,
-                nest_budget=1,
-                max_depth=3,
-                prove_fn=_mock_prove,
-                do_prove=True,
-            )
-    assert rr.attempt.induct_sort == "Queue"
-    assert rr.nest_children, "Queue→Lst nest must remain"
-    for c in rr.nest_children:
-        child_sort = peek_structural_induct_sort(
-            smt, c.formula or "", goal_name=c.obl_id,
-        )
-        assert child_sort == "Lst"
-
-
 def test_library_prompt_filters_current_scheme_only() -> None:
     """Prompt library hides α-dup of current scheme block; keeps other pins."""
     from induction_scheme.ledger import (
@@ -1265,9 +995,9 @@ def test_harvest_scheme_proved_stores_measure_prelude() -> None:
             assert harvest_scheme_proved_to_library(att, tmp_child, depth=1) == 0
             assert load_lemma_library(tmp_child) == []
 
-    # 2. Root depth=0, default PIN_BASE=off: measure bridge + companion nonneg pinned; base/step/wf skipped.
+    # 2. Root depth=0: only measure bridge + companion nonneg pinned; base/step/wf skipped.
     with tempfile.TemporaryDirectory() as tmp:
-        with patch.dict(os.environ, {"LEMMA_LIBRARY": "on", "INDUCTION_SCHEME_PIN_BASE": "off"}):
+        with patch.dict(os.environ, {"LEMMA_LIBRARY": "on"}):
             n = harvest_scheme_proved_to_library(att, tmp, depth=0)
             assert n == 2
             items = load_lemma_library(tmp)
@@ -1280,17 +1010,7 @@ def test_harvest_scheme_proved_stores_measure_prelude() -> None:
             out = inject_library_axioms(smt, items)
             assert "(declare-fun __scheme_nat_to_int (Nat) Int)" in out
 
-    # 3. Root depth=0, PIN_BASE=on: root base also pinned (no prelude); step/wf still skipped.
-    with tempfile.TemporaryDirectory() as tmp_base:
-        with patch.dict(os.environ, {"LEMMA_LIBRARY": "on", "INDUCTION_SCHEME_PIN_BASE": "on"}):
-            n = harvest_scheme_proved_to_library(att, tmp_base, depth=0)
-            assert n == 3
-            items = load_lemma_library(tmp_base)
-            by_f = {i["formula"]: i for i in items}
-            assert plain_base in by_f and plain_step not in by_f
-            assert not str(by_f[plain_base].get("prelude") or "").strip()
-
-    # 4. Standalone nonneg without any substantive measure bridge: not pinned and no prelude merge.
+    # 3. Standalone nonneg without any substantive measure bridge: not pinned and no prelude merge.
     att_nonneg_only = SchemeAttempt(
         goal_name="template",
         induct_var="xs",
@@ -1305,10 +1025,9 @@ def test_harvest_scheme_proved_stores_measure_prelude() -> None:
             assert harvest_scheme_proved_to_library(att_nonneg_only, tmp_nn, depth=0) == 0
 
 
-def test_same_node_scheme_dedup_and_frontier_default_off() -> None:
-    """Same node skips redundant scheme re-runs while Lib is unchanged; frontier backup defaults off."""
-    from exp_flags import induction_scheme_frontier_backup_enabled
-    from induction_scheme.mate_glue import library_for_prompt, try_frontier_backup_at_node_end
+def test_same_node_scheme_dedup_and_library_prompt_filter() -> None:
+    """Same node skips redundant scheme re-runs while Lib is unchanged; low-signal pins hidden."""
+    from induction_scheme.mate_glue import library_for_prompt
 
     with patch.dict(os.environ, {
         "INDUCTION_SCHEME": "on",
@@ -1323,22 +1042,6 @@ def test_same_node_scheme_dedup_and_frontier_default_off() -> None:
         assert should_run_induction_scheme(failed, goal_name="template", lib_count=3) is True
         # Different goal_name still runs.
         assert should_run_induction_scheme(failed, goal_name="sub_1", lib_count=2) is True
-
-    with patch.dict(os.environ, {}, clear=False):
-        os.environ.pop("INDUCTION_SCHEME_FRONTIER_BACKUP", None)
-        assert induction_scheme_frontier_backup_enabled() is False
-        called = []
-        ok = try_frontier_backup_at_node_end(
-            load_failed=lambda: {},
-            save_failed=lambda d: None,
-            smt_content="",
-            goal_name="g",
-            work_dir=Path(tempfile.mkdtemp()),
-            had_success_child=True,
-            set_outcome=lambda **k: None,
-            prove_fn=lambda *a, **k: called.append(a),
-        )
-        assert ok is False and not called
 
     # Prompt library hides historical scheme base/nonneg pins, keeps measure bridges & LLM lemmas.
     lib = [
@@ -1463,7 +1166,6 @@ def test_secondary_structural_var_fallback_closes_when_primary_fails() -> None:
                 mode="structural",
                 prove_fn=prove_fn,
                 do_prove=True,
-                nest_budget=0,
                 max_depth=3,
             )
     assert rr.close_parent is True
@@ -1518,7 +1220,6 @@ def test_secondary_structural_not_adopted_on_partial_or_deep_subgoal() -> None:
                 prove_fn=prove_partial,
                 do_prove=True,
                 depth=0,
-                nest_budget=0,
                 max_depth=3,
             )
     assert rr.close_parent is False
@@ -1538,7 +1239,6 @@ def test_secondary_structural_not_adopted_on_partial_or_deep_subgoal() -> None:
                 prove_fn=prove_partial,
                 do_prove=True,
                 depth=1,
-                nest_budget=0,
                 max_depth=3,
             )
     assert rr_deep.close_parent is False
@@ -1562,10 +1262,6 @@ def main() -> int:
         test_scheme_prompt_flag_off_suppresses_block,
         test_scheme_prompt_includes_measure_prelude_smt,
         test_dispatch_close_after_attempt_not_midway,
-        test_nest_vs_frontier_and_backup,
-        test_nest_dispatch_when_budget_allows,
-        test_mid_depth_can_still_nest_for_next_var,
-        test_depth_cap_marks_frontier,
         test_measure_len_append_emits_r1_on_append,
         test_structural_still_preferred_in_both_on_len_append,
         test_measure_bubsort_picks_size,
@@ -1584,12 +1280,9 @@ def main() -> int:
         test_secondary_structural_not_adopted_on_partial_or_deep_subgoal,
         test_qsort_emits_descent_not_isort_templates,
         test_heap_r1_r2_bridges_goal10_12_13,
-        test_measure_obligations_do_not_nest,
-        test_cross_sort_blocks_same_sort_nest,
-        test_cross_sort_allows_queue_to_lst,
         test_library_prompt_filters_current_scheme_only,
         test_harvest_scheme_proved_stores_measure_prelude,
-        test_same_node_scheme_dedup_and_frontier_default_off,
+        test_same_node_scheme_dedup_and_library_prompt_filter,
         test_scheme_sat_marks_invalid_and_harvests,
     ]
     failed = 0

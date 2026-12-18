@@ -2003,7 +2003,6 @@ def quick_run(
     depth: int = 0,
     ancestor_stack: AncestorStack = (),
     seed_extra_user: Optional[str] = None,
-    scheme_nest_budget: int = 1,
 ) -> Tuple[bool, List[str], List[str]]:
     """Quick-run entry: returns verification result, subgoal files, and generated lemmas."""
     smt_file_path = Path(base_path)
@@ -2054,8 +2053,6 @@ def quick_run(
                 depth=depth,
                 max_depth=int(config.get("MAX_RECURSION_DEPTH") or 3),
                 current_goal=original_forall,
-                nest_budget=scheme_nest_budget,
-                scheme_only=False,
                 base_path=base_path,
                 **_scheme_prove,
             )
@@ -2461,8 +2458,6 @@ def prove_run(
     ancestor_stack: AncestorStack = (),
     *,
     skip_initial_diag: Optional[dict] = None,
-    scheme_only: bool = False,
-    scheme_nest_budget: int = 1,
 ) -> bool:
     """Prompt-strategy recursive verification (main entry)."""
     outcome = {"proved": False, "reason": "attempts_exhausted"}
@@ -2478,8 +2473,6 @@ def prove_run(
             parent_goal_name, skip_initial, _done,
             ancestor_stack=ancestor_stack or empty_ancestor_stack(),
             skip_initial_diag=skip_initial_diag,
-            scheme_only=scheme_only,
-            scheme_nest_budget=scheme_nest_budget,
         )
     finally:
         if depth == 0:
@@ -2508,8 +2501,6 @@ def _prove_run_body(
     *,
     ancestor_stack: AncestorStack = (),
     skip_initial_diag: Optional[dict] = None,
-    scheme_only: bool = False,
-    scheme_nest_budget: int = 1,
 ) -> bool:
     """Prompt-strategy recursive verification (main entry)."""
     # Check recursion-depth limit
@@ -2557,66 +2548,6 @@ def _prove_run_body(
         )
     except Exception:
         current_formula = None
-
-    # Scheme-only NEST children: no LLM.
-    if scheme_only and induction_scheme_enabled():
-        if skip_initial:
-            log_exp("skip_initial_prove", goal=base_name, because="scheme_nest")
-        elif perform_initial_verification(
-            goal_smt_file, base_path=base_path, goal_name=base_name
-        ):
-            return _done(True, "direct_prove")
-        try:
-            from induction_scheme.mate_glue import (
-                run_scheme_only_node,
-                scheme_prove_kwargs_for_backend,
-            )
-
-            _scheme_prove = scheme_prove_kwargs_for_backend("cvc5")
-
-            solver_content = solver_smt_content(
-                goal_smt_file.read_text(encoding="utf-8"),
-                base_path,
-                add_patterns=False,
-            )
-
-            def _child_prove(
-                child_name, *, depth, nest_budget, skip_initial, scheme_only, mode,
-            ):
-                return prove_run(
-                    base_path,
-                    child_name,
-                    depth=depth,
-                    strategy_mode=strategy_mode,
-                    baseline_only=False,
-                    parent_goal_name=base_name,
-                    skip_initial=skip_initial,
-                    ancestor_stack=ancestor_stack,
-                    scheme_only=scheme_only,
-                    scheme_nest_budget=nest_budget,
-                )
-
-            ok = run_scheme_only_node(
-                smt_content=solver_content,
-                goal_name=base_name,
-                work_dir=Path(base_path),
-                depth=depth,
-                max_depth=max_depth,
-                nest_budget=scheme_nest_budget,
-                skip_initial=skip_initial,
-                current_goal=current_formula,
-                load_failed=lambda: load_failed_lemmas(base_path, base_name),
-                save_failed=lambda d: save_failed_lemmas(base_path, base_name, d),
-                set_outcome=lambda **kw: _set_node_outcome(
-                    base_path, base_name, **kw
-                ),
-                child_prove_fn=_child_prove,
-                **_scheme_prove,
-            )
-            return _done(ok, "scheme" if ok else "scheme_fail")
-        except Exception as exc:
-            logging.warning("scheme_only node failed: %s", exc)
-            return _done(False, "scheme_fail")
 
     # Run initial verification check
     if skip_initial:
@@ -2705,7 +2636,6 @@ def _prove_run_body(
                     depth=depth,
                     ancestor_stack=ancestor_stack,
                     seed_extra_user=seed_extra,
-                    scheme_nest_budget=scheme_nest_budget,
                 )
                 if ret or extracted_asserts:
                     break
@@ -2757,12 +2687,8 @@ def _prove_run_body(
             if induction_scheme_enabled():
                 try:
                     from induction_scheme.mate_glue import (
-                        scheme_prove_kwargs_for_backend,
                         try_scheme_close_after_attempt,
-                        try_scheme_nest_after_attempt,
                     )
-
-                    _scheme_prove = scheme_prove_kwargs_for_backend("cvc5")
 
                     if try_scheme_close_after_attempt(
                         load_failed=lambda: load_failed_lemmas(base_path, base_name),
@@ -2775,48 +2701,6 @@ def _prove_run_body(
                         goal_name=base_name,
                     ):
                         return _done(True, "scheme")
-                    if not ret:
-                        solver_content = solver_smt_content(
-                            goal_smt_file.read_text(encoding="utf-8"),
-                            base_path,
-                            add_patterns=False,
-                        )
-
-                        def _nest_child(
-                            child_name, *, depth, nest_budget, skip_initial,
-                            scheme_only, mode,
-                        ):
-                            return prove_run(
-                                base_path,
-                                child_name,
-                                depth=depth,
-                                strategy_mode=strategy_mode,
-                                parent_goal_name=base_name,
-                                skip_initial=skip_initial,
-                                ancestor_stack=ancestor_stack,
-                                scheme_only=True,
-                                scheme_nest_budget=nest_budget,
-                            )
-
-                        if try_scheme_nest_after_attempt(
-                            load_failed=lambda: load_failed_lemmas(
-                                base_path, base_name
-                            ),
-                            save_failed=lambda d: save_failed_lemmas(
-                                base_path, base_name, d
-                            ),
-                            parent_smt_content=solver_content,
-                            parent_goal=base_name,
-                            work_dir=Path(base_path),
-                            depth=depth,
-                            max_depth=max_depth,
-                            child_prove_fn=_nest_child,
-                            set_outcome=lambda **kw: _set_node_outcome(
-                                base_path, base_name, **kw
-                            ),
-                            **_scheme_prove,
-                        ):
-                            return _done(True, "scheme_nest")
                 except Exception as exc:
                     logging.warning("scheme post-attempt failed: %s", exc)
             # ret=True means a potentially useful subgoal was found, not that the proof succeeded
@@ -2887,28 +2771,15 @@ def _prove_run_body(
 
     # All strategies and attempts failed
     logging.error(f"{base_name}: all strategies failed")
-    # InductionScheme frontier backup: only prove, no nest/LLM.
+    # Final root-level Phase-2 incremental scheme close if Lib gained LLM lemmas.
     if induction_scheme_enabled():
         try:
             from induction_scheme.mate_glue import (
                 scheme_prove_kwargs_for_backend,
-                try_frontier_backup_at_node_end,
                 try_incremental_scheme_close_at_node_end,
             )
-            from induction_scheme.ledger import latest_scheme_attempt
 
             _scheme_prove = scheme_prove_kwargs_for_backend("cvc5")
-
-            def _had_success_child() -> bool:
-                data = load_failed_lemmas(base_path, base_name)
-                att = latest_scheme_attempt(data, goal_name=base_name)
-                if att is not None and any(
-                    o.status == "proved" for o in att.obligations
-                ):
-                    return True
-                tree = data.get("obligation") or {}
-                return _obligation_tree_has_proved_child(tree)
-
             solver_content = solver_smt_content(
                 goal_smt_file.read_text(encoding="utf-8"),
                 base_path,
@@ -2928,53 +2799,9 @@ def _prove_run_body(
                 **_scheme_prove,
             ):
                 return _done(True, "scheme_incremental")
-            if try_frontier_backup_at_node_end(
-                load_failed=lambda: load_failed_lemmas(base_path, base_name),
-                save_failed=lambda d: save_failed_lemmas(base_path, base_name, d),
-                smt_content=solver_content,
-                goal_name=base_name,
-                work_dir=Path(base_path),
-                had_success_child=_had_success_child(),
-                set_outcome=lambda **kw: _set_node_outcome(
-                    base_path, base_name, **kw
-                ),
-                base_path=base_path,
-                depth=depth,
-                **_scheme_prove,
-            ):
-                return _done(True, "scheme_frontier")
-            # Library may have grown from scheme harvest; try root finish next.
         except Exception as exc:
-            logging.warning("scheme frontier backup failed: %s", exc)
+            logging.warning("scheme incremental close failed: %s", exc)
     # Optional root finish: longer re-prove (library inject if on).
     if maybe_root_finish_prove(base_path, base_name, depth=depth):
         return _done(True, "root_finish_prove")
     return _done(False, "attempts_exhausted")
-
-
-def _obligation_tree_has_proved_child(node) -> bool:
-    if not isinstance(node, dict):
-        return False
-    children = node.get("children") or node.get("nodes") or []
-    if not isinstance(children, list):
-        children = []
-    for ch in children:
-        if not isinstance(ch, dict):
-            continue
-        if str(ch.get("status") or "") == "proved":
-            return True
-        if _obligation_tree_has_proved_child(ch):
-            return True
-    return False
-
-
-# def _retry_original_after_llm_exhausted(base_path: str, goal_name: str) -> bool:
-#     """After every LLM attempt on this node failed, retry the original goal once."""
-#     goal_smt_file = Path(base_path) / f"{goal_name}.smt2"
-#     retry_timeout = config["RETRY_CVC_TIMEOUT"]
-#     logging.info("All LLM attempts failed; one extra-time re-prove of original goal timeout=%s", retry_timeout)
-#     retry = run_cvc(goal_smt_file, retry_timeout)
-#     if retry.proved:
-#         logging.info("Original goal proved after raising timeout to %d seconds!", retry_timeout)
-#         return True
-#     return False

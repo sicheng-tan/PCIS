@@ -56,8 +56,6 @@ def setup_environment():
     vampire_binary = os.getenv('VAMPIRE_BINARY', './vampire/vampire')  # Vampire binary path
     max_attempts_per_prompt = int(os.getenv('MAX_ATTEMPTS_PER_PROMPT', '3'))  # max attempts per prompt strategy
     default_cvc_timeout = int(os.getenv('DEFAULT_CVC_TIMEOUT', '60'))  # default CVC5 timeout (initial verification)
-    # Unused while post-LLM 100s retry is commented out in Mate_new*.py.
-    retry_cvc_timeout = int(os.getenv('RETRY_CVC_TIMEOUT', '100'))  # legacy: extra-time re-prove of original goal; unused in the paper
     combined_cvc_timeout = int(os.getenv('COMBINED_CVC_TIMEOUT', '60'))  # CVC5 timeout with lemmas
     max_recursion_depth = int(os.getenv('MAX_RECURSION_DEPTH', '3'))  # max recursion depth
     task_timeout = int(os.getenv('TASK_TIMEOUT', '1200'))  # per-task timeout (seconds)
@@ -76,10 +74,10 @@ def setup_environment():
     problem_profiler_trigger = os.getenv('PROBLEM_PROFILER_TRIGGER', 'always')
     induction_scheme = os.getenv('INDUCTION_SCHEME', 'off')
     induction_scheme_mode = os.getenv('INDUCTION_SCHEME_MODE', 'structural')
-    induction_scheme_trigger = os.getenv('INDUCTION_SCHEME_TRIGGER', 'after_useless')
+    induction_scheme_trigger = os.getenv('INDUCTION_SCHEME_TRIGGER', 'root_always')
     induction_scheme_goal_gate = os.getenv('INDUCTION_SCHEME_GOAL_GATE', 'on')
     induction_scheme_prompt = os.getenv('INDUCTION_SCHEME_PROMPT', 'on')
-    induction_scheme_nest = os.getenv('INDUCTION_SCHEME_NEST', 'cross_sort')
+    induction_scheme_prompt_trigger = os.getenv('INDUCTION_SCHEME_PROMPT_TRIGGER', 'after_useless')
     unproved_not_invalid = os.getenv('UNPROVED_NOT_INVALID', 'on')
     subgoal_sat_abort = os.getenv('SUBGOAL_SAT_ABORT', 'on')
     lemma_defined_symbols = os.getenv('LEMMA_DEFINED_SYMBOLS', 'on')
@@ -135,7 +133,6 @@ def setup_environment():
         'VAMPIRE_BINARY': vampire_binary,
         'MAX_ATTEMPTS_PER_PROMPT': max_attempts_per_prompt,
         'DEFAULT_CVC_TIMEOUT': default_cvc_timeout,
-        'RETRY_CVC_TIMEOUT': retry_cvc_timeout,
         'COMBINED_CVC_TIMEOUT': combined_cvc_timeout,
         'MAX_RECURSION_DEPTH': max_recursion_depth,
         'TASK_TIMEOUT': task_timeout,
@@ -155,7 +152,7 @@ def setup_environment():
         'INDUCTION_SCHEME_TRIGGER': induction_scheme_trigger,
         'INDUCTION_SCHEME_GOAL_GATE': induction_scheme_goal_gate,
         'INDUCTION_SCHEME_PROMPT': induction_scheme_prompt,
-        'INDUCTION_SCHEME_NEST': induction_scheme_nest,
+        'INDUCTION_SCHEME_PROMPT_TRIGGER': induction_scheme_prompt_trigger,
         'UNPROVED_NOT_INVALID': unproved_not_invalid,
         'SUBGOAL_SAT_ABORT': subgoal_sat_abort,
         'LEMMA_DEFINED_SYMBOLS': lemma_defined_symbols,
@@ -178,14 +175,14 @@ def setup_environment():
 _TRUE_VALUES = frozenset({"1", "true", "on", "yes"})
 _FALSE_VALUES = frozenset({"0", "false", "off", "no"})
 _SCHEDULE_OFF_VALUES = frozenset({"off", "false", "no", "none"})
-DEFAULT_LLM_TEMPERATURE_SCHEDULE = (0.2, 0.9)
+DEFAULT_LLM_TEMPERATURE_SCHEDULE = None
 
 
 def _parse_temperature_schedule(raw, name):
-    """Parse comma-separated tiered temperatures (default ``(0.2, 0.9)``).
+    """Parse optional comma-separated tiered temperatures (default disabled).
 
-    Set ``off`` / ``false`` / ``none`` to disable tiered scheduling and keep
-    the model's fixed base temperature.
+    When unset or set to ``off`` / ``false`` / ``none``, returns ``None`` so
+    calls keep the model's fixed base temperature (0.9).
     """
     if raw is None or str(raw).strip() == "":
         return DEFAULT_LLM_TEMPERATURE_SCHEDULE

@@ -189,17 +189,19 @@ def test_tiered_temperature_schedule_and_invoke() -> None:
     )
     from llm_time_budget import invoke_configured_chat
 
-    assert _parse_temperature_schedule(None, "LLM_TEMPERATURE_SCHEDULE") == DEFAULT_LLM_TEMPERATURE_SCHEDULE
-    assert DEFAULT_LLM_TEMPERATURE_SCHEDULE == (0.2, 0.9)
+    # Disabled by default: keeps fixed base temperature (0.9) without requiring env=off.
+    assert DEFAULT_LLM_TEMPERATURE_SCHEDULE is None
+    assert _parse_temperature_schedule(None, "LLM_TEMPERATURE_SCHEDULE") is None
+    assert _parse_temperature_schedule("", "LLM_TEMPERATURE_SCHEDULE") is None
     assert _parse_temperature_schedule("off", "LLM_TEMPERATURE_SCHEDULE") is None
     assert _parse_temperature_schedule("0.1, 0.5, 0.85", "LLM_TEMPERATURE_SCHEDULE") == (0.1, 0.5, 0.85)
 
-    cfg = {"LLM_TEMPERATURE_SCHEDULE": DEFAULT_LLM_TEMPERATURE_SCHEDULE}
+    assert temperature_for_attempt({"LLM_TEMPERATURE_SCHEDULE": None}, 1) is None
+    cfg = {"LLM_TEMPERATURE_SCHEDULE": (0.2, 0.9)}
     assert temperature_for_attempt(cfg, 1) == 0.2
     assert temperature_for_attempt(cfg, 2) == 0.9
     assert temperature_for_attempt(cfg, 3) == 0.9
     assert temperature_for_attempt(cfg, 1, retry_step=1) == 0.9
-    assert temperature_for_attempt({"LLM_TEMPERATURE_SCHEDULE": None}, 1) is None
 
     seen = []
 

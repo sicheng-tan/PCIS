@@ -137,17 +137,15 @@ def harvest_scheme_proved_to_library(
 
     Policy:
     - Never pin child subgoal obligations (``depth > 0``) into the global library.
-    - Never pin ``wf`` shells or unclosed structural ``step`` obligations.
+    - Never pin ``wf`` shells or structural ``base`` / ``step`` obligations.
     - Always pin proved substantive ``measure`` bridges (descent / μ-hom / invariant).
     - Pin ``nonneg`` only when at least one substantive ``measure`` bridge was proved.
-    - Pin root structural ``base`` cases only when ``INDUCTION_SCHEME_PIN_BASE=on``.
     """
     if not base_path or not attempt or attempt.skipped:
         return 0
     if depth > 0:
         return 0
     try:
-        from exp_flags import induction_scheme_pin_base_enabled
         from proof_context_reuse.obligation_tree import (
             add_proved_lemma,
             lemma_library_enabled,
@@ -157,7 +155,6 @@ def harvest_scheme_proved_to_library(
         return 0
     if not lemma_library_enabled():
         return 0
-    pin_base = induction_scheme_pin_base_enabled()
     has_substantive_measure = any(
         o.kind == "measure"
         and o.status == "proved"
@@ -172,9 +169,7 @@ def harvest_scheme_proved_to_library(
             continue
         if obl.ctor == "wf":
             continue
-        if obl.kind == "step":
-            continue
-        if obl.kind == "base" and not pin_base:
+        if obl.kind in ("base", "step"):
             continue
         if obl.kind == "measure" and obl.ctor == "nonneg" and not has_substantive_measure:
             continue
@@ -389,7 +384,6 @@ def attempt_dict_summary(attempt: SchemeAttempt) -> Dict[str, Any]:
         "close_reason": attempt.close_reason,
         "n_obl": len(attempt.obligations),
         "n_proved": sum(1 for o in attempt.obligations if o.status == "proved"),
-        "frontier": list(attempt.frontier_ids),
         "skipped": attempt.skipped,
         "skip_reason": attempt.skip_reason,
     }

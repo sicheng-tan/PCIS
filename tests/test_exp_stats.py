@@ -166,7 +166,7 @@ def test_flags_compact_includes_ablation_keys() -> None:
     assert "PROBLEM_PROFILER_MIN_ATTEMPT=" in compact
     assert "PROBLEM_PROFILER_TRIGGER=" in compact
     assert "INDUCTION_SCHEME=" in compact
-    assert "INDUCTION_SCHEME_NEST=" in compact
+    assert "INDUCTION_SCHEME_PROMPT_TRIGGER=" in compact
     assert "LEMMA_WELLFORMED_CHECK=" in compact
     assert "LLM_INVALID_CE_VERIFY=" in compact
     assert "LLM_INVALID_CE_RETRIES=" in compact

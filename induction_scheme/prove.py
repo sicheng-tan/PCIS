@@ -134,12 +134,6 @@ def prove_obligations(
 
     ordered = sorted(targets, key=_prio)
     if len(ordered) > SCHEME_PROVE_MAX_OBLS:
-        for o in ordered[SCHEME_PROVE_MAX_OBLS:]:
-            if o.status not in ("proved", "invalid"):
-                o.status = "frontier"
-                o.no_nest = True
-                if o.obl_id not in attempt.frontier_ids:
-                    attempt.frontier_ids.append(o.obl_id)
         ordered = ordered[:SCHEME_PROVE_MAX_OBLS]
 
     # Phase 1: prove priority-0/1 in parallel (no cross-deps among them usually)
@@ -252,9 +246,9 @@ def prove_goal_gate(
 
     ``smt_content`` should already include the lemma library when the caller
     used ``solver_smt_content``. On ``failed``/``error``, sets
-    ``goal_gate_status`` so the dispatcher refuses prompt/NEST. On
-    ``timeout``, obligations may still short-prove / nest; only
-    ``kind=scheme`` close stays blocked until a later gate proves.
+    ``goal_gate_status`` so the dispatcher suppresses prompt/close. On
+    ``timeout``, obligations may still short-prove; only ``kind=scheme``
+    close stays blocked until a later gate proves.
     """
     if not enabled:
         attempt.goal_gate_status = "off"
@@ -289,16 +283,3 @@ def prove_goal_gate(
     else:
         attempt.goal_gate_status = "failed"
     return attempt
-
-
-def mark_frontier(attempt: SchemeAttempt, obl_ids: Sequence[str]) -> None:
-    for oid in obl_ids:
-        if oid not in attempt.frontier_ids:
-            attempt.frontier_ids.append(oid)
-    by_id = {o.obl_id: o for o in attempt.obligations}
-    for oid in obl_ids:
-        obl = by_id.get(oid)
-        if obl is not None:
-            obl.no_nest = True
-            if obl.status not in ("proved", "invalid"):
-                obl.status = "frontier"

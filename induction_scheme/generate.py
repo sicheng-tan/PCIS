@@ -31,7 +31,6 @@ def generate_scheme(
     goal_name: str = "",
     mode: str = "structural",
     depth: int = 0,
-    nest_budget: int = 1,
     current_goal: Optional[str] = None,
 ) -> SchemeAttempt:
     """Build ≤1 scheme attempt (see ``generate_scheme_candidates`` for both).
@@ -44,7 +43,6 @@ def generate_scheme(
         goal_name=goal_name,
         mode=mode,
         depth=depth,
-        nest_budget=nest_budget,
         current_goal=current_goal,
     )
     if cands:
@@ -54,7 +52,6 @@ def generate_scheme(
         goal_name=goal_name or "",
         mode=(mode or "structural").strip().lower() or "structural",
         depth=depth,
-        nest_budget=nest_budget,
         skipped=True,
         skip_reason="no_scheme_candidate",
     )
@@ -67,14 +64,13 @@ def generate_scheme_candidates(
     goal_name: str = "",
     mode: str = "structural",
     depth: int = 0,
-    nest_budget: int = 1,
     current_goal: Optional[str] = None,
 ) -> List[SchemeAttempt]:
     """Return validated structural and/or measure candidates.
 
     For ``both``, both axes are included when each validates (RC goals order
     measure first). Dispatch short-proves all viable axes and merges
-    nest/harvest — it does not pick a single winner by gate alone.
+    side-axis obligations for ledger/harvest.
     """
     mode_l = (mode or "structural").strip().lower()
     if mode_l not in ("structural", "measure", "both"):
@@ -97,7 +93,6 @@ def generate_scheme_candidates(
                 goal_name=goal_name or "",
                 mode=mode_l if mode_l != "both" else "structural",
                 depth=depth,
-                nest_budget=nest_budget,
             ),
             profile,
             binders,
@@ -113,7 +108,6 @@ def generate_scheme_candidates(
                 goal_name=goal_name or "",
                 mode=mode_l if mode_l != "both" else "measure",
                 depth=depth,
-                nest_budget=nest_budget,
             ),
             profile,
             binders,
@@ -211,7 +205,6 @@ def generate_secondary_structural_candidate(
     exclude_var: str,
     goal_name: str = "",
     depth: int = 0,
-    nest_budget: int = 1,
     current_goal: Optional[str] = None,
 ) -> Optional[SchemeAttempt]:
     """Build the next-best validated structural attempt excluding ``exclude_var``."""
@@ -234,7 +227,6 @@ def generate_secondary_structural_candidate(
                 goal_name=goal_name or "",
                 mode="structural",
                 depth=depth,
-                nest_budget=nest_budget,
             ),
             profile,
             binders,
@@ -1044,27 +1036,6 @@ def select_induct_var(
     """
     cands = select_induct_var_candidates(profile, binders, matrix, max_vars=1)
     return cands[0] if cands else None
-
-
-def peek_structural_induct_sort(
-    smt_text: str,
-    goal_formula: str,
-    *,
-    goal_name: str = "",
-) -> Optional[str]:
-    """Sort ``select_induct_var`` would pick for ``goal_formula`` (no obligations)."""
-    formula = normalize_lemma_formula(goal_formula or "")
-    if not formula:
-        return None
-    profile = build_problem_profile(smt_text, problem_id=goal_name or "scheme_peek")
-    binders, matrix = _split_forall(formula)
-    if not matrix:
-        matrix = formula
-        binders = []
-    if not binders and matrix.startswith("(forall"):
-        binders, matrix = _split_forall(matrix)
-    choice = select_induct_var(profile, binders, matrix)
-    return choice[1] if choice else None
 
 
 def validate_scheme(

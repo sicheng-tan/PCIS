@@ -26,31 +26,15 @@ PROVE_PROFILES = (
 # ``VAMPIRE_SERIAL_DUAL=on``, ``default_vampire_prove`` runs serial tip→portfolio
 # instead of racing that singleton list.
 
-# At most one induct variable per node (sequential nesting picks another
-# binder on the child goal — not simultaneous multi-var induction).
+# At most one induct variable per node.
 MAX_VARS = 1
 
-# Each nested scheme child costs this many depth units vs MAX_RECURSION_DEPTH.
-# Scheme nesting shares the lemma-tree depth budget: a node may still
-# generate base/step and short-prove at the last usable depth; it just cannot
-# spawn another scheme child when ``depth + DEPTH_COST >= max_depth``.
-DEPTH_COST = 1
-
-# Soft enable for scheme→child nesting (``>0`` allows nest while depth permits).
-# Multi-hop nested induction (e.g. xs → ys → zs) is limited by shared
-# ``max_depth``, not by burning this to zero after one hop.
-NEST = 1
-
-# Cap short-prove obligations per scheme axis (priority order; rest → frontier).
+# Cap short-prove obligations per scheme axis (priority order; rest left open).
 SCHEME_PROVE_MAX_OBLS = 8
 
 # Max Phase-2 incremental re-proves per root node when Lib gains LLM lemmas.
 MAX_INCREMENTAL_REPROVES = 3
 
-# Child nodes never call an LLM in the lightweight plan.
-CHILD_LLM = False
-
-# Ledger key under failed_lemmas.json.
+# Ledger keys under failed_lemmas.json.
 SCHEME_ATTEMPTS_KEY = "scheme_attempts"
 SCHEME_PENDING_KEY = "scheme_pending_close"
-SCHEME_DISPATCH_KEY = "scheme_dispatch"

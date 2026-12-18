@@ -20,12 +20,13 @@ from exp_flags import (
     ancestor_prompt_enabled,
     induction_scheme_enabled,
     induction_scheme_mode,
-    induction_scheme_nest_policy,
+    induction_scheme_prompt_trigger,
     normalize_strategy_mode,
     paper_schedule_prompt,
     problem_profiler_enabled,
     resolve_prompt_pack,
     should_inject_problem_profiler,
+    should_inject_scheme_prompt,
     should_run_induction_scheme,
     unproved_not_invalid_enabled,
 )
@@ -258,8 +259,8 @@ def test_main_ablation_matrix_flags() -> None:
         "PROBLEM_PROFILER_TRIGGER": "after_useless",
         "INDUCTION_SCHEME": "on",
         "INDUCTION_SCHEME_MODE": "both",
-        "INDUCTION_SCHEME_TRIGGER": "after_useless",
-        "INDUCTION_SCHEME_NEST": "cross_sort",
+        "INDUCTION_SCHEME_TRIGGER": "root_always",
+        "INDUCTION_SCHEME_PROMPT_TRIGGER": "after_useless",
         "LLM_INVALID_ONLY_STOP": "on",
     }
     with patch.dict(os.environ, gse, clear=False):
@@ -268,9 +269,12 @@ def test_main_ablation_matrix_flags() -> None:
         assert not ancestor_cycle_filter_enabled() and not ancestor_prompt_enabled()
         assert problem_profiler_enabled() and induction_scheme_enabled()
         assert induction_scheme_mode() == "both"
-        assert induction_scheme_nest_policy() == "cross_sort"
+        assert induction_scheme_prompt_trigger() == "after_useless"
         assert should_inject_problem_profiler(useless)
-        assert should_run_induction_scheme(useless)
+        assert should_run_induction_scheme({}, depth=0)
+        assert should_run_induction_scheme(useless, depth=1)
+        assert should_inject_scheme_prompt(useless)
+        assert not should_inject_scheme_prompt({"exp_attempts": []})
         assert not should_inject_problem_profiler({"exp_attempts": []})
 
     pcis = {
@@ -280,11 +284,12 @@ def test_main_ablation_matrix_flags() -> None:
         "PROBLEM_PROFILER_TRIGGER": "after_useless",
         "INDUCTION_SCHEME": "on",
         "INDUCTION_SCHEME_MODE": "both",
-        "INDUCTION_SCHEME_TRIGGER": "after_useless",
-        "INDUCTION_SCHEME_NEST": "cross_sort",
+        "INDUCTION_SCHEME_TRIGGER": "root_always",
+        "INDUCTION_SCHEME_PROMPT_TRIGGER": "after_useless",
     }
     with patch.dict(os.environ, pcis, clear=False):
         assert lemma_library_enabled() and obligation_tree_enabled()
         assert problem_profiler_enabled() and induction_scheme_enabled()
         assert should_inject_problem_profiler(useless)
-        assert should_run_induction_scheme(useless)
+        assert should_run_induction_scheme({}, depth=0)
+        assert should_inject_scheme_prompt(useless)

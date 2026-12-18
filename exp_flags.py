@@ -117,15 +117,15 @@ def induction_scheme_mode() -> str:
 
 
 def induction_scheme_trigger() -> str:
-    """``always`` | ``root_always`` | ``after_failed`` | ``after_useless`` (default)."""
-    raw = (os.getenv("INDUCTION_SCHEME_TRIGGER") or "after_useless").strip().lower()
+    """``always`` | ``root_always`` (default) | ``after_failed`` | ``after_useless``."""
+    raw = (os.getenv("INDUCTION_SCHEME_TRIGGER") or "root_always").strip().lower()
     if raw in ("always", "on"):
         return "always"
-    if raw in ("root_always", "root-always", "root"):
-        return "root_always"
+    if raw in ("after_useless", "useless", "last_useless"):
+        return "after_useless"
     if raw in ("after_failed", "after_fail", "failed", "after_attempt"):
         return "after_failed"
-    return "after_useless"
+    return "root_always"
 
 
 def induction_scheme_goal_gate_enabled() -> bool:
@@ -172,32 +172,9 @@ def should_inject_scheme_prompt(failed_data: Optional[dict] = None) -> bool:
     return last_kind == "useless"
 
 
-def induction_scheme_nest_policy() -> str:
-    """Scheme→child nest policy: ``cross_sort`` | ``on`` | ``off``."""
-    raw = (os.getenv("INDUCTION_SCHEME_NEST") or "cross_sort").strip().lower()
-    if raw in _OFF_VALUES:
-        return "off"
-    if raw in ("on", "all", "any", "same_ok", "same-ok"):
-        return "on"
-    if raw in ("cross_sort", "cross-sort", "cross"):
-        return "cross_sort"
-    return "cross_sort"
-
-
-def induction_scheme_frontier_backup_enabled() -> bool:
-    """Optional node-end frontier backup re-prove (default off; superseded by root finish)."""
-    return _flag_enabled("INDUCTION_SCHEME_FRONTIER_BACKUP", default="off")
-
-
-def induction_scheme_pin_base_enabled() -> bool:
-    """Whether root-level proved structural ``base@C`` cases are pinned to global Lib (default off)."""
-    return _flag_enabled("INDUCTION_SCHEME_PIN_BASE", default="off")
-
-
 def should_run_induction_scheme(
     failed_data: Optional[dict] = None,
     *,
-    scheme_only: bool = False,
     depth: Optional[int] = None,
     goal_name: Optional[str] = None,
     lib_count: Optional[int] = None,
@@ -213,8 +190,6 @@ def should_run_induction_scheme(
     """
     if not induction_scheme_enabled():
         return False
-    if scheme_only:
-        return True
     data = failed_data if isinstance(failed_data, dict) else {}
     attempts = data.get("exp_attempts") or []
     if not isinstance(attempts, list):

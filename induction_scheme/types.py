@@ -20,13 +20,9 @@ class SchemeObligation:
     inst_term: str = ""
     validated: bool = False
     validate_errors: List[str] = field(default_factory=list)
-    status: str = "open"  # open | proved | failed | frontier | invalid
+    status: str = "open"  # open | proved | failed | invalid
     prove_status: str = ""
     prove_elapsed: float = 0.0
-    node_id: Optional[str] = None
-    skip_initial: bool = False
-    no_nest: bool = False
-    parent_obl_id: Optional[str] = None
 
     def summary(self) -> str:
         tag = f"{self.kind}@{self.ctor}" if self.ctor else self.kind
@@ -60,17 +56,13 @@ class SchemeAttempt:
     # True when obligations are concrete descent/semantic bridges (not bare WF).
     bridge_primary: bool = False
     depth: int = 0
-    nest_budget: int = 1
     validated: bool = False
     validate_errors: List[str] = field(default_factory=list)
     obligations: List[SchemeObligation] = field(default_factory=list)
     closed: bool = False
-    close_reason: str = ""  # short_prove | nest | frontier | ""
-    frontier_ids: List[str] = field(default_factory=list)
-    had_success_child: bool = False
+    close_reason: str = ""  # short_prove | incremental_reprove | ""
     skipped: bool = False
     skip_reason: str = ""
-    backup_ran: bool = False
     # axioms ∧ library ∧ base ∧ step ⊢ G gate (optional soundness check).
     goal_gate_status: str = "off"  # off | skipped | proved | failed | timeout | error
     goal_gate_elapsed: float = 0.0
@@ -116,20 +108,6 @@ class SchemeAttempt:
             return False
         return True
 
-    def open_frontier(self) -> List[SchemeObligation]:
-        by_id = {o.obl_id: o for o in self.obligations}
-        out: List[SchemeObligation] = []
-        for fid in self.frontier_ids:
-            obl = by_id.get(fid)
-            if obl is not None and obl.status not in ("proved", "invalid"):
-                out.append(obl)
-        if out:
-            return out
-        return [
-            o for o in self.obligations
-            if o.no_nest and o.status not in ("proved", "invalid")
-        ]
-
     def diagnosis_line(self) -> str:
         if self.skipped:
             return f"scheme skipped ({self.skip_reason or 'n/a'})"
@@ -140,8 +118,6 @@ class SchemeAttempt:
         extra = ""
         if self.closed:
             extra = f"; closed={self.close_reason or 'yes'}"
-        elif self.frontier_ids:
-            extra = f"; frontier={len(self.frontier_ids)}"
         if self.goal_gate_status and self.goal_gate_status != "off":
             extra += f"; gate={self.goal_gate_status}"
         mu = f"; μ=`{self.measure_fun}`" if self.measure_fun else ""
@@ -173,7 +149,6 @@ class SchemeRoundResult:
 
     attempt: SchemeAttempt
     close_parent: bool = False
-    nest_children: List[SchemeObligation] = field(default_factory=list)
     formulas_for_usefulness: List[str] = field(default_factory=list)  # always empty
     # Other axes short-proved in the same round (e.g. measure beside structural).
     side_attempts: List[SchemeAttempt] = field(default_factory=list)
